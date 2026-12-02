@@ -2899,6 +2899,106 @@ def _sync_layer_inputs(max_layer_no: int):
     st.session_state["layer_view_end"] = e
 
 
+def _densify_ring_2d(coords, max_seg_len: float) -> np.ndarray:
+    pts = np.asarray(coords, dtype=float)
+    if len(pts) < 2:
+        return pts
+    out = [pts[0]]
+    for i in range(len(pts) - 1):
+        p0, p1 = pts[i], pts[i + 1]
+        d = float(np.linalg.norm(p1 - p0))
+        if d > max_seg_len and max_seg_len > 1e-6:
+            n = int(np.ceil(d / max_seg_len))
+            for k in range(1, n):
+                out.append(p0 + (p1 - p0) * (k / n))
+        out.append(p1)
+    return np.asarray(out, dtype=float)
+
+
+def _extrude_polygon_no_engine(poly: Polygon, height: float) -> trimesh.Trimesh:
+    """외부 triangulation 엔진(mapbox-earcut/triangle/manifold3d) 없이 Shapely만으로 2.5D 압출."""
+    from shapely.ops import triangulate
+
+    h = float(height)
+    if poly.is_empty or poly.area <= 1e-9 or h <= 1e-9:
+        return trimesh.Trimesh()
+
+    tris_2d = []
+    try:
+        from shapely import constrained_delaunay_triangles
+        cdt = constrained_delaunay_triangles(poly)
+        geoms = list(cdt.geoms) if hasattr(cdt, "geoms") else [cdt]
+        for t in geoms:
+            if t.geom_type == "Polygon" and not t.is_empty and t.area > 1e-9:
+                if poly.covers(t.representative_point()):
+                    tris_2d.append(np.asarray(t.exterior.coords[:3], dtype=float))
+    except Exception:
+        tris_2d = []
+
+    if not tris_2d:
+        minx, miny, maxx, maxy = poly.bounds
+        span = max(maxx - minx, maxy - miny, 1.0)
+        step = max(span / 40.0, 2.0)
+        ext_pts = _densify_ring_2d(poly.exterior.coords, step)
+        int_rings = [_densify_ring_2d(r.coords, step) for r in poly.interiors]
+        poly_dense = Polygon(ext_pts, int_rings)
+        if not poly_dense.is_valid:
+            poly_dense = poly_dense.buffer(0)
+        for t in triangulate(poly_dense):
+            if t.geom_type == "Polygon" and not t.is_empty and t.area > 1e-9:
+                if poly.contains(t.centroid):
+                    tris_2d.append(np.asarray(t.exterior.coords[:3], dtype=float))
+
+    verts = []
+    faces = []
+    v_idx = 0
+
+    for tri in tris_2d:
+        p0, p1, p2 = tri[0], tri[1], tri[2]
+        cross = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0])
+        if cross < 0:
+            p1, p2 = p2, p1
+        verts.extend([[p0[0], p0[1], h], [p1[0], p1[1], h], [p2[0], p2[1], h]])
+        faces.append([v_idx, v_idx + 1, v_idx + 2])
+        v_idx += 3
+        verts.extend([[p0[0], p0[1], 0.0], [p2[0], p2[1], 0.0], [p1[0], p1[1], 0.0]])
+        faces.append([v_idx, v_idx + 1, v_idx + 2])
+        v_idx += 3
+
+    def _add_ring_walls(coords, want_ccw: bool):
+        nonlocal v_idx
+        pts = np.asarray(coords, dtype=float)
+        if len(pts) < 3:
+            return
+        if np.linalg.norm(pts[0] - pts[-1]) > 1e-9:
+            pts = np.vstack([pts, pts[0]])
+        area2 = float(np.sum(pts[:-1, 0] * pts[1:, 1] - pts[1:, 0] * pts[:-1, 1]))
+        is_ccw = area2 > 0.0
+        if is_ccw != want_ccw:
+            pts = pts[::-1]
+        for i in range(len(pts) - 1):
+            a, b = pts[i], pts[i + 1]
+            if np.linalg.norm(b - a) < 1e-9:
+                continue
+            verts.extend([
+                [a[0], a[1], 0.0],
+                [b[0], b[1], 0.0],
+                [b[0], b[1], h],
+                [a[0], a[1], h],
+            ])
+            faces.append([v_idx, v_idx + 1, v_idx + 2])
+            faces.append([v_idx, v_idx + 2, v_idx + 3])
+            v_idx += 4
+
+    _add_ring_walls(poly.exterior.coords, want_ccw=True)
+    for interior in poly.interiors:
+        _add_ring_walls(interior.coords, want_ccw=False)
+
+    if not faces:
+        return trimesh.Trimesh()
+    return trimesh.Trimesh(vertices=np.asarray(verts, dtype=float), faces=np.asarray(faces, dtype=np.int64), process=True)
+
+
 def generate_formwork_stl_from_mesh(
     mesh: trimesh.Trimesh,
     gap_mm: float = 5.0,
@@ -2954,10 +3054,7 @@ def generate_formwork_stl_from_mesh(
         geoms = [geom] if geom.geom_type == "Polygon" else list(getattr(geom, "geoms", []))
         for g in geoms:
             if g.geom_type == "Polygon" and not g.is_empty and g.area > 1e-6:
-                try:
-                    m = extrude_robust_dense(g, height=float(h))
-                except Exception:
-                    m = trimesh.creation.extrude_polygon(g, height=float(h))
+                m = _extrude_polygon_no_engine(g, height=float(h))
                 if m is not None and len(m.faces) > 0:
                     meshes.append(m)
         return meshes
