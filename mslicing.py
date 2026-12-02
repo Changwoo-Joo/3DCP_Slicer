@@ -3068,7 +3068,7 @@ def _cap_axis_cut_no_engine(mesh: trimesh.Trimesh, axis_idx: int, cut_val: float
     return trimesh.Trimesh(vertices=np.asarray(verts, dtype=float), faces=np.asarray(faces, dtype=np.int64), process=True)
 
 
-def _slice_solid_half(mesh: trimesh.Trimesh, axis_idx: int, cut_val: float, keep_positive: bool) -> Optional[trimesh.Trimesh]:
+def _slice_solid_half(mesh: trimesh.Trimesh, axis_idx: int, cut_val: float, keep_positive: bool, do_cap: bool = True) -> Optional[trimesh.Trimesh]:
     if mesh is None or len(mesh.faces) == 0:
         return None
     b = np.asarray(mesh.bounds, dtype=float)
@@ -3089,7 +3089,7 @@ def _slice_solid_half(mesh: trimesh.Trimesh, axis_idx: int, cut_val: float, keep
     n_keep[axis_idx] = 1.0 if keep_positive else -1.0
     out_sign = -1.0 if keep_positive else 1.0
 
-    cap = _cap_axis_cut_no_engine(mesh, axis_idx, cut_val, outward_sign=out_sign)
+    cap = _cap_axis_cut_no_engine(mesh, axis_idx, cut_val, outward_sign=out_sign) if do_cap else None
     part = trimesh.intersections.slice_mesh_plane(mesh, plane_normal=n_keep, plane_origin=origin, cap=False)
     if part is None or len(part.faces) == 0:
         return None
@@ -3102,7 +3102,17 @@ def _slice_solid_half(mesh: trimesh.Trimesh, axis_idx: int, cut_val: float, keep
     return part
 
 
-def split_formwork_mesh(mesh_solid, cut_x=None, cut_y=None, cut_z=None, cavity_mesh=None, wall_thickness_mm: float = 0.0):
+def split_formwork_mesh(
+    mesh_solid,
+    cut_x=None,
+    cut_y=None,
+    cut_z=None,
+    cavity_mesh=None,
+    wall_thickness_mm: float = 0.0,
+    include_bottom: bool = True,
+    include_top: bool = True,
+):
+    """솔리드/속빈 거푸집을 분할. include_top/include_bottom이 False이면 Z 분할 시에도 윗면/아랫면을 생성하지 않음."""
     thk = max(float(wall_thickness_mm), 0.0) if cavity_mesh is not None else 0.0
     parts = [("", mesh_solid.copy(), cavity_mesh.copy() if cavity_mesh is not None else None)]
 
@@ -3115,14 +3125,21 @@ def split_formwork_mesh(mesh_solid, cut_x=None, cut_y=None, cut_z=None, cavity_m
             if cut_val <= b[0, axis_idx] + 1e-4 or cut_val >= b[1, axis_idx] - 1e-4:
                 next_parts.append((lbl, m_out, m_cav))
                 continue
-            out_l = _slice_solid_half(m_out, axis_idx, float(cut_val), keep_positive=False)
-            cav_l = _slice_solid_half(m_cav, axis_idx, float(cut_val) - thk, keep_positive=False) if m_cav is not None else None
+
+            # Z축 분할 시: 아랫조각(Z1)의 윗면은 include_top에 따르고, 윗조각(Z2)의 바닥면은 include_bottom에 따름
+            cap_l = bool(include_top) if axis_idx == 2 else True
+            cap_h = bool(include_bottom) if axis_idx == 2 else True
+            thk_l = thk if cap_l else 0.0
+            thk_h = thk if cap_h else 0.0
+
+            out_l = _slice_solid_half(m_out, axis_idx, float(cut_val), keep_positive=False, do_cap=cap_l)
+            cav_l = _slice_solid_half(m_cav, axis_idx, float(cut_val) - thk_l, keep_positive=False, do_cap=cap_l) if m_cav is not None else None
             if out_l is not None:
                 tag = f"{axis_name}1"
                 next_parts.append((f"{lbl}_{tag}" if lbl else tag, out_l, cav_l))
 
-            out_h = _slice_solid_half(m_out, axis_idx, float(cut_val), keep_positive=True)
-            cav_h = _slice_solid_half(m_cav, axis_idx, float(cut_val) + thk, keep_positive=True) if m_cav is not None else None
+            out_h = _slice_solid_half(m_out, axis_idx, float(cut_val), keep_positive=True, do_cap=cap_h)
+            cav_h = _slice_solid_half(m_cav, axis_idx, float(cut_val) + thk_h, keep_positive=True, do_cap=cap_h) if m_cav is not None else None
             if out_h is not None:
                 tag = f"{axis_name}2"
                 next_parts.append((f"{lbl}_{tag}" if lbl else tag, out_h, cav_h))
@@ -3209,7 +3226,6 @@ def generate_inner_formwork_from_paths(
     include_bottom: bool = True,
     include_top: bool = True,
 ):
-    """반환: (표시/저장용 최종 메시, 외곽 메시, 속빈 내부 공동 메시 또는 None)"""
     if not paths_items:
         raise ValueError("먼저 슬라이싱을 실행해 TCP 경로를 생성해 주세요.")
 
@@ -3299,7 +3315,6 @@ def generate_inner_formwork_from_paths(
         c_inv = cavity_mesh.copy()
         c_inv.invert()
         parts_list = [outer_mesh, c_inv]
-        # 바닥면/윗면이 열려 있는 속빈 쉘의 경우 테두리 링(벽 두께 면)을 막아 수밀 메시 유지
         if not include_bottom:
             rv, rf = [], []
             _add_cap_faces(rv, rf, inset_layers[0][2].difference(cav_layers[0][2]), inset_layers[0][0], is_bottom=True)
@@ -5277,6 +5292,8 @@ with center_col:
                             fw_solid_tr, cut_x=cx, cut_y=cy, cut_z=cz,
                             cavity_mesh=fw_cav_tr,
                             wall_thickness_mm=float(st.session_state.get("fw_shell_thickness_mm", 15.0)),
+                            include_bottom=bool(st.session_state.get("fw_include_bottom", True)),
+                            include_top=bool(st.session_state.get("fw_include_top", True)),
                         )
                         stem_fw = Path(st.session_state.get("formwork_stl_name") or "inner_formwork.stl").stem
                         if split_parts:
