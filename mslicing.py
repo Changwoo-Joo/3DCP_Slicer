@@ -3096,8 +3096,11 @@ def generate_inner_formwork_from_paths(
     n_samples: int = 128,
     bottom_extra_mm: float = 0.0,
     top_extra_mm: float = 0.0,
+    solid_fill: bool = True,
+    shell_thickness_mm: float = 15.0,
 ) -> trimesh.Trimesh:
-    """슬라이싱된 3D TCP 경로의 각 레이어 형상을 따라 안쪽으로 inset_mm(노즐 반지름)만큼 들어간 3D 내부 거푸집 STL 생성."""
+    """슬라이싱된 3D TCP 경로의 각 레이어 형상을 따라 안쪽으로 inset_mm(노즐 반지름)만큼 들어간 3D 내부 거푸집 STL 생성.
+    solid_fill=True이면 내부가 꽉 찬 솔리드 거푸집, False이면 shell_thickness_mm 두께의 속빈 쉘 거푸집을 생성."""
     if not paths_items:
         raise ValueError("먼저 슬라이싱을 실행해 TCP 경로를 생성해 주세요.")
 
@@ -3169,8 +3172,9 @@ def generate_inner_formwork_from_paths(
 
     verts = []
     faces = []
-
     L = len(inset_layers)
+
+    # 1) 외벽 정점 및 로프트
     for z_val, ring, _ in inset_layers:
         for pt in ring:
             verts.append([float(pt[0]), float(pt[1]), float(z_val)])
@@ -3187,26 +3191,89 @@ def generate_inner_formwork_from_paths(
             faces.append([v00, v01, v11])
             faces.append([v00, v11, v10])
 
-    v_idx = len(verts)
-    z_bot, _, poly_bot = inset_layers[0]
-    for tri in _triangulate_polygon_2d(poly_bot):
-        p0, p1, p2 = tri[0], tri[1], tri[2]
-        cross = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0])
-        if cross < 0:
-            p1, p2 = p2, p1
-        verts.extend([[p0[0], p0[1], z_bot], [p2[0], p2[1], z_bot], [p1[0], p1[1], z_bot]])
-        faces.append([v_idx, v_idx + 1, v_idx + 2])
-        v_idx += 3
+    # 2) 속빈 쉘(solid_fill=False)인 경우 내벽 로프트 + 링 캡
+    use_hollow = (not bool(solid_fill)) and float(shell_thickness_mm) > 0.5
+    inner_layers = []
+    if use_hollow:
+        thk = float(shell_thickness_mm)
+        prev_in = None
+        ok_all = True
+        for z_val, _, p_out in inset_layers:
+            p_cav = p_out.buffer(-thk, join_style=1)
+            if p_cav.is_empty:
+                ok_all = False
+                break
+            if p_cav.geom_type == "MultiPolygon":
+                valid = [g for g in p_cav.geoms if not g.is_empty and g.area > 1e-6]
+                if not valid:
+                    ok_all = False
+                    break
+                p_cav = max(valid, key=lambda g: g.area)
+            if p_cav.geom_type != "Polygon" or p_cav.area <= 1e-6:
+                ok_all = False
+                break
+            r_cav = _resample_closed_ring_uniform(p_cav.exterior.coords, n_samples=n_samples, ref_pt=prev_in, want_ccw=True)
+            if len(r_cav) != n_samples:
+                ok_all = False
+                break
+            prev_in = r_cav[0].copy()
+            inner_layers.append((z_val, r_cav, p_cav))
+        if not ok_all:
+            use_hollow = False
 
-    z_top, _, poly_top = inset_layers[-1]
-    for tri in _triangulate_polygon_2d(poly_top):
-        p0, p1, p2 = tri[0], tri[1], tri[2]
-        cross = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0])
-        if cross < 0:
-            p1, p2 = p2, p1
-        verts.extend([[p0[0], p0[1], z_top], [p1[0], p1[1], z_top], [p2[0], p2[1], z_top]])
-        faces.append([v_idx, v_idx + 1, v_idx + 2])
-        v_idx += 3
+    if use_hollow and len(inner_layers) == L:
+        in_offset = len(verts)
+        for z_val, r_cav, _ in inner_layers:
+            for pt in r_cav:
+                verts.append([float(pt[0]), float(pt[1]), float(z_val)])
+        # 내벽은 법선이 안쪽을 향하도록 와인딩 반전
+        for li in range(L - 1):
+            base0 = in_offset + li * n_samples
+            base1 = in_offset + (li + 1) * n_samples
+            for i in range(n_samples):
+                inext = (i + 1) % n_samples
+                v00 = base0 + i
+                v01 = base0 + inext
+                v10 = base1 + i
+                v11 = base1 + inext
+                faces.append([v00, v11, v01])
+                faces.append([v00, v10, v11])
+
+        poly_bot = inset_layers[0][2].difference(inner_layers[0][2])
+        poly_top = inset_layers[-1][2].difference(inner_layers[-1][2])
+    else:
+        poly_bot = inset_layers[0][2]
+        poly_top = inset_layers[-1][2]
+
+    # 3) 바닥 캡(CW) & 상단 캡(CCW)
+    v_idx = len(verts)
+    z_bot = inset_layers[0][0]
+    bot_geoms = [poly_bot] if poly_bot.geom_type == "Polygon" else list(getattr(poly_bot, "geoms", []))
+    for g in bot_geoms:
+        if g.geom_type != "Polygon" or g.is_empty:
+            continue
+        for tri in _triangulate_polygon_2d(g):
+            p0, p1, p2 = tri[0], tri[1], tri[2]
+            cross = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0])
+            if cross < 0:
+                p1, p2 = p2, p1
+            verts.extend([[p0[0], p0[1], z_bot], [p2[0], p2[1], z_bot], [p1[0], p1[1], z_bot]])
+            faces.append([v_idx, v_idx + 1, v_idx + 2])
+            v_idx += 3
+
+    z_top = inset_layers[-1][0]
+    top_geoms = [poly_top] if poly_top.geom_type == "Polygon" else list(getattr(poly_top, "geoms", []))
+    for g in top_geoms:
+        if g.geom_type != "Polygon" or g.is_empty:
+            continue
+        for tri in _triangulate_polygon_2d(g):
+            p0, p1, p2 = tri[0], tri[1], tri[2]
+            cross = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0])
+            if cross < 0:
+                p1, p2 = p2, p1
+            verts.extend([[p0[0], p0[1], z_top], [p1[0], p1[1], z_top], [p2[0], p2[1], z_top]])
+            faces.append([v_idx, v_idx + 1, v_idx + 2])
+            v_idx += 3
 
     return trimesh.Trimesh(vertices=np.asarray(verts, dtype=float), faces=np.asarray(faces, dtype=np.int64), process=True)
 
@@ -3220,13 +3287,15 @@ def build_formwork_preview_fig(
     split_parts=None,
     explode_mm: float = 0.0,
     cut_planes=None,
+    show_offsets: bool = False,
     height: int = 820,
 ) -> go.Figure:
     fig = go.Figure()
+    center_color = PATH_COLOR_LIGHT if show_offsets else PATH_COLOR_DEFAULT
     if buf and len(buf.get("solid", {}).get("x", [])) > 0:
         fig.add_trace(go.Scatter3d(
             x=buf["solid"]["x"], y=buf["solid"]["y"], z=buf["solid"]["z"],
-            mode="lines", line=dict(width=4, color=PATH_COLOR_DEFAULT),
+            mode="lines", line=dict(width=4, color=center_color),
             name="슬라이싱 경로 (TCP)", showlegend=True,
         ))
     if buf and len(buf.get("dot", {}).get("x", [])) > 0:
@@ -3235,6 +3304,25 @@ def build_formwork_preview_fig(
             mode="lines", line=dict(width=3, dash="dot", color="#FF0000"),
             name="비출력 이동", showlegend=True,
         ))
+    if show_offsets and buf:
+        if len(buf.get("off_l", {}).get("x", [])) > 0:
+            fig.add_trace(go.Scatter3d(
+                x=buf["off_l"]["x"], y=buf["off_l"]["y"], z=buf["off_l"]["z"],
+                mode="lines", line=dict(width=4, color=OFFSET_DARK_GRAY),
+                name="레이어 폭 (좌)", showlegend=True,
+            ))
+        if len(buf.get("off_r", {}).get("x", [])) > 0:
+            fig.add_trace(go.Scatter3d(
+                x=buf["off_r"]["x"], y=buf["off_r"]["y"], z=buf["off_r"]["z"],
+                mode="lines", line=dict(width=4, color=OFFSET_DARK_GRAY),
+                name="레이어 폭 (우)", showlegend=False,
+            ))
+        if len(buf.get("caps", {}).get("x", [])) > 0:
+            fig.add_trace(go.Scatter3d(
+                x=buf["caps"]["x"], y=buf["caps"]["y"], z=buf["caps"]["z"],
+                mode="lines", line=dict(width=6, color=CAP_COLOR),
+                name="캡 강조", showlegend=False,
+            ))
     if show_model and model_mesh is not None and len(model_mesh.faces) > 0:
         mv, mf = model_mesh.vertices, model_mesh.faces
         fig.add_trace(go.Mesh3d(
@@ -3274,7 +3362,6 @@ def build_formwork_preview_fig(
             name="내부 거푸집 STL", showlegend=True,
         ))
 
-    # 절단면 평면 시각화
     if cut_planes and fw_mesh is not None and len(fw_mesh.faces) > 0:
         b = np.asarray(fw_mesh.bounds, dtype=float)
         pad = 15.0
@@ -3328,8 +3415,10 @@ for _fw_k, _fw_v in {
     "formwork_dy": 0.0,
     "formwork_dz": 0.0,
     "formwork_rz": 0.0,
-    "formwork_opacity": 0.55,
+    "formwork_opacity": 0.65,
     "formwork_show_model": False,
+    "fw_solid_fill": True,
+    "fw_shell_thickness_mm": 15.0,
     "fw_split_enable_x": False,
     "fw_split_enable_y": False,
     "fw_split_enable_z": False,
@@ -3967,6 +4056,17 @@ with st.sidebar.expander("거푸집 STL 자동생성 · 저장 · 불러오기",
         _default_r = 15.0
     fw_nozzle_r = st.number_input("노즐 반지름(안쪽 오프셋, mm)", min_value=0.0, max_value=500.0, value=_default_r, step=0.5, key="ui_fw_nozzle_r")
     fw_extra_gap = st.number_input("추가 여유 간격(mm)", min_value=0.0, max_value=200.0, value=0.0, step=0.5, key="ui_fw_extra_gap")
+    fw_solid_fill = st.checkbox("거푸집 내부 꽉 채우기 (솔리드)", value=bool(st.session_state.get("fw_solid_fill", True)), key="ui_fw_solid_fill")
+    st.session_state.fw_solid_fill = bool(fw_solid_fill)
+    fw_shell_thk = st.number_input(
+        "속빈 거푸집 벽 두께(mm)",
+        min_value=1.0, max_value=200.0,
+        value=float(st.session_state.get("fw_shell_thickness_mm", 15.0)),
+        step=1.0,
+        disabled=bool(fw_solid_fill),
+        key="ui_fw_shell_thk",
+    )
+    st.session_state.fw_shell_thickness_mm = float(fw_shell_thk)
     fw_bot_ext = st.number_input("바닥 연장 높이(mm)", min_value=0.0, max_value=500.0, value=0.0, step=5.0, key="ui_fw_bot_ext")
     fw_top_ext = st.number_input("상단 연장 높이(mm)", min_value=0.0, max_value=500.0, value=0.0, step=5.0, key="ui_fw_top_ext")
 
@@ -3983,6 +4083,8 @@ with st.sidebar.expander("거푸집 STL 자동생성 · 저장 · 불러오기",
                 n_samples=128,
                 bottom_extra_mm=float(fw_bot_ext),
                 top_extra_mm=float(fw_top_ext),
+                solid_fill=bool(fw_solid_fill),
+                shell_thickness_mm=float(fw_shell_thk),
             )
             st.session_state.formwork_mesh_raw = gen_fw
             st.session_state.formwork_stl_name = f"{st.session_state.get('base_name', 'output')}_inner_formwork.stl"
@@ -3994,7 +4096,8 @@ with st.sidebar.expander("거푸집 STL 자동생성 · 저장 · 불러오기",
             st.session_state.fw_split_val_y = None
             st.session_state.fw_split_val_z = None
             st.session_state.main_view = "거푸집 대입"
-            st.success(f"내부 거푸집 생성 완료 (안쪽 오프셋 {float(fw_nozzle_r) + float(fw_extra_gap):.1f}mm)!")
+            mode_txt = "내부 꽉 채움(솔리드)" if fw_solid_fill else f"속빈 쉘(벽 {float(fw_shell_thk):.1f}mm)"
+            st.success(f"내부 거푸집 생성 완료 ({mode_txt}, 안쪽 오프셋 {float(fw_nozzle_r) + float(fw_extra_gap):.1f}mm)!")
         except Exception as e:
             st.error(f"거푸집 자동 생성 실패: {e}")
 
@@ -5266,6 +5369,7 @@ with center_col:
                 split_parts=split_parts,
                 explode_mm=float(st.session_state.fw_split_explode_mm) if split_parts else 0.0,
                 cut_planes=cut_planes if cut_planes else None,
+                show_offsets=bool(st.session_state.get("apply_offsets_flag", False)),
                 height=740,
             )
             st.plotly_chart(fig_fw, use_container_width=True, key="formwork_preview_chart", config={"displayModeBar": False})
