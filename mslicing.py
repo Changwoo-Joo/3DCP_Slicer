@@ -3103,7 +3103,6 @@ def _slice_solid_half(mesh: trimesh.Trimesh, axis_idx: int, cut_val: float, keep
 
 
 def split_formwork_mesh(mesh_solid, cut_x=None, cut_y=None, cut_z=None, cavity_mesh=None, wall_thickness_mm: float = 0.0):
-    """솔리드 외곽 메시를 분할하고, 속빈 거푸집(cavity_mesh 존재)인 경우 절단면에서도 wall_thickness_mm 벽 두께가 유지되도록 내부 공동을 안쪽으로 후퇴 절단하여 결합."""
     thk = max(float(wall_thickness_mm), 0.0) if cavity_mesh is not None else 0.0
     parts = [("", mesh_solid.copy(), cavity_mesh.copy() if cavity_mesh is not None else None)]
 
@@ -3116,14 +3115,12 @@ def split_formwork_mesh(mesh_solid, cut_x=None, cut_y=None, cut_z=None, cavity_m
             if cut_val <= b[0, axis_idx] + 1e-4 or cut_val >= b[1, axis_idx] - 1e-4:
                 next_parts.append((lbl, m_out, m_cav))
                 continue
-            # 음의 쪽 (L): 외곽은 cut_val, 내부 공동은 cut_val - thk에서 절단
             out_l = _slice_solid_half(m_out, axis_idx, float(cut_val), keep_positive=False)
             cav_l = _slice_solid_half(m_cav, axis_idx, float(cut_val) - thk, keep_positive=False) if m_cav is not None else None
             if out_l is not None:
                 tag = f"{axis_name}1"
                 next_parts.append((f"{lbl}_{tag}" if lbl else tag, out_l, cav_l))
 
-            # 양의 쪽 (H): 외곽은 cut_val, 내부 공동은 cut_val + thk에서 절단
             out_h = _slice_solid_half(m_out, axis_idx, float(cut_val), keep_positive=True)
             cav_h = _slice_solid_half(m_cav, axis_idx, float(cut_val) + thk, keep_positive=True) if m_cav is not None else None
             if out_h is not None:
@@ -3158,7 +3155,25 @@ def _largest_polygon(g):
     return None
 
 
-def _build_closed_loft_solid(layers_list, n_samples: int) -> trimesh.Trimesh:
+def _add_cap_faces(verts, faces, geom_all, z_cap: float, is_bottom: bool):
+    v_idx = len(verts)
+    geoms = [geom_all] if geom_all.geom_type == "Polygon" else list(getattr(geom_all, "geoms", []))
+    for g in geoms:
+        if g.geom_type != "Polygon" or g.is_empty:
+            continue
+        for tri in _triangulate_polygon_2d(g):
+            p0, p1, p2 = tri[0], tri[1], tri[2]
+            cross = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0])
+            if cross < 0:
+                p1, p2 = p2, p1
+            if is_bottom:
+                p1, p2 = p2, p1
+            verts.extend([[p0[0], p0[1], z_cap], [p1[0], p1[1], z_cap], [p2[0], p2[1], z_cap]])
+            faces.append([v_idx, v_idx + 1, v_idx + 2])
+            v_idx += 3
+
+
+def _build_loft_mesh(layers_list, n_samples: int, cap_bottom: bool = True, cap_top: bool = True) -> trimesh.Trimesh:
     verts, faces = [], []
     L = len(layers_list)
     for z_val, ring, _ in layers_list:
@@ -3170,18 +3185,10 @@ def _build_closed_loft_solid(layers_list, n_samples: int) -> trimesh.Trimesh:
             inx = (i + 1) % n_samples
             faces.append([b0 + i, b0 + inx, b1 + inx])
             faces.append([b0 + i, b1 + inx, b1 + i])
-    v_idx = len(verts)
-    for poly_cap, z_cap, is_bottom in [(layers_list[0][2], layers_list[0][0], True), (layers_list[-1][2], layers_list[-1][0], False)]:
-        for tri in _triangulate_polygon_2d(poly_cap):
-            p0, p1, p2 = tri[0], tri[1], tri[2]
-            cross = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0])
-            if cross < 0:
-                p1, p2 = p2, p1
-            if is_bottom:
-                p1, p2 = p2, p1
-            verts.extend([[p0[0], p0[1], z_cap], [p1[0], p1[1], z_cap], [p2[0], p2[1], z_cap]])
-            faces.append([v_idx, v_idx + 1, v_idx + 2])
-            v_idx += 3
+    if cap_bottom:
+        _add_cap_faces(verts, faces, layers_list[0][2], layers_list[0][0], is_bottom=True)
+    if cap_top:
+        _add_cap_faces(verts, faces, layers_list[-1][2], layers_list[-1][0], is_bottom=False)
     m = trimesh.Trimesh(vertices=np.asarray(verts, dtype=float), faces=np.asarray(faces, dtype=np.int64), process=True)
     try:
         m.merge_vertices()
@@ -3199,8 +3206,10 @@ def generate_inner_formwork_from_paths(
     solid_fill: bool = True,
     shell_thickness_mm: float = 15.0,
     corner_round_mm: float = 0.0,
+    include_bottom: bool = True,
+    include_top: bool = True,
 ):
-    """반환: (표시/저장용 최종 메시, 외곽 솔리드 메시, 속빈 내부 공동 메시 또는 None)"""
+    """반환: (표시/저장용 최종 메시, 외곽 메시, 속빈 내부 공동 메시 또는 None)"""
     if not paths_items:
         raise ValueError("먼저 슬라이싱을 실행해 TCP 경로를 생성해 주세요.")
 
@@ -3262,13 +3271,13 @@ def generate_inner_formwork_from_paths(
         zt, rt, pt = inset_layers[-1]
         inset_layers.append((zt + float(top_extra_mm), rt.copy(), pt))
 
-    solid_mesh = _build_closed_loft_solid(inset_layers, n_samples)
+    outer_mesh = _build_loft_mesh(inset_layers, n_samples, cap_bottom=bool(include_bottom), cap_top=bool(include_top))
 
     cavity_mesh = None
     if (not bool(solid_fill)) and float(shell_thickness_mm) > 0.5:
         thk = float(shell_thickness_mm)
-        z_min_c = inset_layers[0][0] + thk
-        z_max_c = inset_layers[-1][0] - thk
+        z_min_c = inset_layers[0][0] + (thk if include_bottom else 0.0)
+        z_max_c = inset_layers[-1][0] - (thk if include_top else 0.0)
         if z_max_c > z_min_c + 1.0:
             cav_layers = []
             prev_in = None
@@ -3284,20 +3293,32 @@ def generate_inner_formwork_from_paths(
                 prev_in = r_cav[0].copy()
                 cav_layers.append((z_val, r_cav, p_cav))
             if len(cav_layers) >= 2:
-                cavity_mesh = _build_closed_loft_solid(cav_layers, n_samples)
+                cavity_mesh = _build_loft_mesh(cav_layers, n_samples, cap_bottom=bool(include_bottom), cap_top=bool(include_top))
 
     if cavity_mesh is not None and len(cavity_mesh.faces) > 0:
         c_inv = cavity_mesh.copy()
         c_inv.invert()
-        final_mesh = trimesh.util.concatenate([solid_mesh, c_inv])
+        parts_list = [outer_mesh, c_inv]
+        # 바닥면/윗면이 열려 있는 속빈 쉘의 경우 테두리 링(벽 두께 면)을 막아 수밀 메시 유지
+        if not include_bottom:
+            rv, rf = [], []
+            _add_cap_faces(rv, rf, inset_layers[0][2].difference(cav_layers[0][2]), inset_layers[0][0], is_bottom=True)
+            if rf:
+                parts_list.append(trimesh.Trimesh(vertices=np.asarray(rv, dtype=float), faces=np.asarray(rf, dtype=np.int64), process=True))
+        if not include_top:
+            rv, rf = [], []
+            _add_cap_faces(rv, rf, inset_layers[-1][2].difference(cav_layers[-1][2]), inset_layers[-1][0], is_bottom=False)
+            if rf:
+                parts_list.append(trimesh.Trimesh(vertices=np.asarray(rv, dtype=float), faces=np.asarray(rf, dtype=np.int64), process=True))
+        final_mesh = trimesh.util.concatenate(parts_list)
         try:
             final_mesh.merge_vertices()
         except Exception:
             pass
     else:
-        final_mesh = solid_mesh
+        final_mesh = outer_mesh
 
-    return final_mesh, solid_mesh, cavity_mesh
+    return final_mesh, outer_mesh, cavity_mesh
 
 
 def build_formwork_preview_fig(buf, fw_mesh, opacity=0.55, show_model=False, model_mesh=None,
@@ -3377,6 +3398,7 @@ for _fw_k, _fw_v in {
     "formwork_dx": 0.0, "formwork_dy": 0.0, "formwork_dz": 0.0, "formwork_rz": 0.0,
     "formwork_opacity": 0.65, "formwork_show_model": False,
     "fw_solid_fill": True, "fw_shell_thickness_mm": 15.0, "fw_corner_round_mm": 0.0,
+    "fw_include_bottom": True, "fw_include_top": True,
     "fw_split_enable_x": False, "fw_split_enable_y": False, "fw_split_enable_z": False,
     "fw_split_val_x": None, "fw_split_val_y": None, "fw_split_val_z": None,
     "fw_split_explode_mm": 15.0, "fw_split_show_planes": True,
@@ -4015,6 +4037,11 @@ with st.sidebar.expander("거푸집 STL 자동생성 · 저장 · 불러오기",
     st.session_state.fw_solid_fill = bool(fw_solid_fill)
     fw_shell_thk = st.number_input("속빈 거푸집 벽 두께(mm)", min_value=1.0, max_value=200.0, value=float(st.session_state.get("fw_shell_thickness_mm", 15.0)), step=1.0, disabled=bool(fw_solid_fill), key="ui_fw_shell_thk")
     st.session_state.fw_shell_thickness_mm = float(fw_shell_thk)
+    ccap1, ccap2 = st.columns(2)
+    fw_inc_top = ccap1.checkbox("윗면 포함", value=bool(st.session_state.get("fw_include_top", True)), key="ui_fw_inc_top")
+    fw_inc_bot = ccap2.checkbox("바닥면 포함", value=bool(st.session_state.get("fw_include_bottom", True)), key="ui_fw_inc_bot")
+    st.session_state.fw_include_top = bool(fw_inc_top)
+    st.session_state.fw_include_bottom = bool(fw_inc_bot)
     fw_bot_ext = st.number_input("바닥 연장 높이(mm)", min_value=0.0, max_value=500.0, value=0.0, step=5.0, key="ui_fw_bot_ext")
     fw_top_ext = st.number_input("상단 연장 높이(mm)", min_value=0.0, max_value=500.0, value=0.0, step=5.0, key="ui_fw_top_ext")
 
@@ -4029,6 +4056,8 @@ with st.sidebar.expander("거푸집 STL 자동생성 · 저장 · 불러오기",
                 solid_fill=bool(fw_solid_fill),
                 shell_thickness_mm=float(fw_shell_thk),
                 corner_round_mm=float(fw_corner_r),
+                include_bottom=bool(fw_inc_bot),
+                include_top=bool(fw_inc_top),
             )
             st.session_state.formwork_mesh_raw = gen_fw
             st.session_state.formwork_mesh_solid_raw = gen_solid
@@ -4040,7 +4069,8 @@ with st.sidebar.expander("거푸집 STL 자동생성 · 저장 · 불러오기",
                 st.session_state[_k] = None
             st.session_state.main_view = "거푸집 대입"
             mode_txt = "내부 꽉 채움(솔리드)" if fw_solid_fill else f"속빈 쉘(벽 {float(fw_shell_thk):.1f}mm)"
-            st.success(f"내부 거푸집 생성 완료 ({mode_txt}, 안쪽 오프셋 {float(fw_nozzle_r) + float(fw_extra_gap):.1f}mm, 모서리 R {float(fw_corner_r):.1f}mm)!")
+            cap_txt = f"윗면 {'ON' if fw_inc_top else 'OFF'} · 바닥면 {'ON' if fw_inc_bot else 'OFF'}"
+            st.success(f"내부 거푸집 생성 완료 ({mode_txt}, {cap_txt})!")
         except Exception as e:
             st.error(f"거푸집 자동 생성 실패: {e}")
 
