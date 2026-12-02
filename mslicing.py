@@ -2979,203 +2979,6 @@ def _resample_closed_ring_uniform(coords, n_samples: int = 128, ref_pt=None, wan
     return out
 
 
-def _round_polygon_corners(poly, r_mm: float):
-    r = max(float(r_mm), 0.0)
-    if r <= 1e-6 or poly is None or poly.is_empty:
-        return poly
-    try:
-        res = poly.buffer(-r, join_style=1).buffer(r, join_style=1)
-        res = res.buffer(r, join_style=1).buffer(-r, join_style=1)
-        if res.is_empty:
-            return poly
-        if res.geom_type == "MultiPolygon":
-            valid = [g for g in res.geoms if not g.is_empty and g.area > 1e-6]
-            if not valid:
-                return poly
-            res = max(valid, key=lambda g: g.area)
-        if res.geom_type != "Polygon" or res.area <= 1e-6:
-            return poly
-        return res
-    except Exception:
-        return poly
-
-
-def _cap_axis_cut_no_engine(mesh_closed: trimesh.Trimesh, axis_idx: int, cut_val: float, outward_sign: float) -> Optional[trimesh.Trimesh]:
-    """반드시 상/하면이 닫힌 기준 메시(mesh_closed)에서 절단 평면의 정확한 폐곡선을 추출해 삐져나옴 없이 단면 캡 생성."""
-    from shapely.geometry import LineString
-    from shapely.ops import polygonize, unary_union
-
-    origin = [0.0, 0.0, 0.0]
-    origin[axis_idx] = float(cut_val)
-    normal = [0.0, 0.0, 0.0]
-    normal[axis_idx] = 1.0
-
-    segs_3d = trimesh.intersections.mesh_plane(mesh_closed, plane_normal=normal, plane_origin=origin)
-    if segs_3d is None or len(segs_3d) == 0:
-        return None
-
-    other_axes = [i for i in range(3) if i != axis_idx]
-    a0, a1 = other_axes[0], other_axes[1]
-
-    lines_2d = []
-    for s in segs_3d:
-        p0 = (round(float(s[0, a0]), 4), round(float(s[0, a1]), 4))
-        p1 = (round(float(s[1, a0]), 4), round(float(s[1, a1]), 4))
-        if p0 != p1:
-            lines_2d.append(LineString([p0, p1]))
-    if not lines_2d:
-        return None
-
-    polys = []
-    try:
-        for p in polygonize(unary_union(lines_2d)):
-            if not p.is_valid:
-                p = p.buffer(0)
-            if not p.is_empty and p.area > 1e-5:
-                polys.append(p)
-    except Exception:
-        polys = []
-
-    if not polys:
-        return None
-
-    combined = unary_union([Polygon(p.exterior.coords) for p in polys if not p.is_empty])
-    polys = [combined] if combined.geom_type == "Polygon" else [g for g in getattr(combined, "geoms", []) if g.geom_type == "Polygon" and g.area > 1e-5]
-
-    out_n = np.zeros(3, dtype=float)
-    out_n[axis_idx] = float(outward_sign)
-
-    verts, faces, v_idx = [], [], 0
-    for p in polys:
-        for tri in _triangulate_polygon_2d(p):
-            pts3 = np.zeros((3, 3), dtype=float)
-            pts3[:, axis_idx] = float(cut_val)
-            pts3[:, a0] = tri[:, 0]
-            pts3[:, a1] = tri[:, 1]
-            n_tri = np.cross(pts3[1] - pts3[0], pts3[2] - pts3[0])
-            if float(np.dot(n_tri, out_n)) < 0.0:
-                pts3 = pts3[[0, 2, 1]]
-            verts.extend(pts3.tolist())
-            faces.append([v_idx, v_idx + 1, v_idx + 2])
-            v_idx += 3
-    if not faces:
-        return None
-    return trimesh.Trimesh(vertices=np.asarray(verts, dtype=float), faces=np.asarray(faces, dtype=np.int64), process=True)
-
-
-def _slice_solid_half(mesh: trimesh.Trimesh, axis_idx: int, cut_val: float, keep_positive: bool, do_cap: bool = True) -> Optional[trimesh.Trimesh]:
-    if mesh is None or len(mesh.faces) == 0:
-        return None
-    b = np.asarray(mesh.bounds, dtype=float)
-    if keep_positive:
-        if cut_val <= b[0, axis_idx] + 1e-4:
-            return mesh.copy()
-        if cut_val >= b[1, axis_idx] - 1e-4:
-            return None
-    else:
-        if cut_val >= b[1, axis_idx] - 1e-4:
-            return mesh.copy()
-        if cut_val <= b[0, axis_idx] + 1e-4:
-            return None
-
-    origin = [0.0, 0.0, 0.0]
-    origin[axis_idx] = float(cut_val)
-    n_keep = [0.0, 0.0, 0.0]
-    n_keep[axis_idx] = 1.0 if keep_positive else -1.0
-    out_sign = -1.0 if keep_positive else 1.0
-
-    cap = _cap_axis_cut_no_engine(mesh, axis_idx, cut_val, outward_sign=out_sign) if do_cap else None
-    part = trimesh.intersections.slice_mesh_plane(mesh, plane_normal=n_keep, plane_origin=origin, cap=False)
-    if part is None or len(part.faces) == 0:
-        return None
-    if cap is not None and len(cap.faces) > 0:
-        part = trimesh.util.concatenate([part, cap])
-    try:
-        part.merge_vertices()
-    except Exception:
-        pass
-    return part
-
-
-def _strip_z_caps(mesh: trimesh.Trimesh, remove_bottom: bool, remove_top: bool, tol: float = 0.25) -> trimesh.Trimesh:
-    """닫힌 솔리드 분할 완료 후, include_bottom/include_top이 False이면 최하단/최상단 수평면(Z 캡)만 정확히 제거."""
-    if mesh is None or len(mesh.faces) == 0 or (not remove_bottom and not remove_top):
-        return mesh
-    b = np.asarray(mesh.bounds, dtype=float)
-    zmin, zmax = float(b[0, 2]), float(b[1, 2])
-    verts = np.asarray(mesh.vertices, dtype=float)
-    faces = np.asarray(mesh.faces, dtype=np.int64)
-    fz = verts[faces, 2]
-    keep = np.ones(len(faces), dtype=bool)
-    if remove_bottom:
-        is_bot = np.all(np.abs(fz - zmin) <= tol, axis=1)
-        keep &= ~is_bot
-    if remove_top:
-        is_top = np.all(np.abs(fz - zmax) <= tol, axis=1)
-        keep &= ~is_top
-    if not np.any(keep):
-        return mesh
-    return trimesh.Trimesh(vertices=verts, faces=faces[keep], process=True)
-
-
-def split_formwork_mesh(
-    mesh_solid,
-    cut_x=None,
-    cut_y=None,
-    cut_z=None,
-    cavity_mesh=None,
-    wall_thickness_mm: float = 0.0,
-    include_bottom: bool = True,
-    include_top: bool = True,
-):
-    """항상 닫힌 솔리드 기준으로 정확히 분할/캡핑한 뒤(삐져나옴 0%), 마지막에 윗면/바닥면 제거 옵션을 적용."""
-    thk = max(float(wall_thickness_mm), 0.0) if cavity_mesh is not None else 0.0
-    parts = [("", mesh_solid.copy(), cavity_mesh.copy() if cavity_mesh is not None else None)]
-
-    for axis_idx, axis_name, cut_val in [(0, "X", cut_x), (1, "Y", cut_y), (2, "Z", cut_z)]:
-        if cut_val is None:
-            continue
-        next_parts = []
-        for lbl, m_out, m_cav in parts:
-            b = np.asarray(m_out.bounds, dtype=float)
-            if cut_val <= b[0, axis_idx] + 1e-4 or cut_val >= b[1, axis_idx] - 1e-4:
-                next_parts.append((lbl, m_out, m_cav))
-                continue
-
-            thk_l = thk if (axis_idx != 2 or include_top) else 0.0
-            thk_h = thk if (axis_idx != 2 or include_bottom) else 0.0
-
-            out_l = _slice_solid_half(m_out, axis_idx, float(cut_val), keep_positive=False, do_cap=True)
-            cav_l = _slice_solid_half(m_cav, axis_idx, float(cut_val) - thk_l, keep_positive=False, do_cap=True) if m_cav is not None else None
-            if out_l is not None:
-                tag = f"{axis_name}1"
-                next_parts.append((f"{lbl}_{tag}" if lbl else tag, out_l, cav_l))
-
-            out_h = _slice_solid_half(m_out, axis_idx, float(cut_val), keep_positive=True, do_cap=True)
-            cav_h = _slice_solid_half(m_cav, axis_idx, float(cut_val) + thk_h, keep_positive=True, do_cap=True) if m_cav is not None else None
-            if out_h is not None:
-                tag = f"{axis_name}2"
-                next_parts.append((f"{lbl}_{tag}" if lbl else tag, out_h, cav_h))
-        parts = next_parts
-
-    final_parts = []
-    for lbl, m_out, m_cav in parts:
-        m_out_clean = _strip_z_caps(m_out, remove_bottom=not include_bottom, remove_top=not include_top)
-        if m_cav is not None and len(m_cav.faces) > 0:
-            m_cav_clean = _strip_z_caps(m_cav, remove_bottom=not include_bottom, remove_top=not include_top)
-            c_inv = m_cav_clean.copy()
-            c_inv.invert()
-            combined = trimesh.util.concatenate([m_out_clean, c_inv])
-            try:
-                combined.merge_vertices()
-            except Exception:
-                pass
-            final_parts.append((lbl if lbl else "ALL", combined))
-        else:
-            final_parts.append((lbl if lbl else "ALL", m_out_clean))
-    return final_parts
-
-
 def _largest_polygon(g):
     if g is None or g.is_empty:
         return None
@@ -3187,7 +2990,22 @@ def _largest_polygon(g):
     return None
 
 
+def _round_polygon_corners(poly, r_mm: float):
+    r = max(float(r_mm), 0.0)
+    if r <= 1e-6 or poly is None or poly.is_empty:
+        return poly
+    try:
+        res = poly.buffer(-r, join_style=1).buffer(r, join_style=1)
+        res = res.buffer(r, join_style=1).buffer(-r, join_style=1)
+        res = _largest_polygon(res)
+        return res if res is not None else poly
+    except Exception:
+        return poly
+
+
 def _add_cap_faces(verts, faces, geom_all, z_cap: float, is_bottom: bool):
+    if geom_all is None or geom_all.is_empty:
+        return
     v_idx = len(verts)
     geoms = [geom_all] if geom_all.geom_type == "Polygon" else list(getattr(geom_all, "geoms", []))
     for g in geoms:
@@ -3205,10 +3023,36 @@ def _add_cap_faces(verts, faces, geom_all, z_cap: float, is_bottom: bool):
             v_idx += 3
 
 
-def _build_loft_mesh(layers_list, n_samples: int, cap_bottom: bool = True, cap_top: bool = True) -> trimesh.Trimesh:
+def _build_loft_mesh_from_polys(
+    z_poly_list,
+    n_samples: int = 128,
+    solid_fill: bool = True,
+    shell_thickness_mm: float = 15.0,
+    include_bottom: bool = True,
+    include_top: bool = True,
+) -> Optional[trimesh.Trimesh]:
+    """(z, Polygon) 리스트로부터 일체형 솔리드 또는 속빈 쉘(벽 두께 완전 마감) 3D 메시 생성."""
+    if not z_poly_list or len(z_poly_list) < 2:
+        return None
+
+    outer_layers = []
+    prev_pt = None
+    for z_val, poly in z_poly_list:
+        p = _largest_polygon(poly)
+        if p is None:
+            continue
+        ring = _resample_closed_ring_uniform(p.exterior.coords, n_samples=n_samples, ref_pt=prev_pt, want_ccw=True)
+        if len(ring) != n_samples:
+            continue
+        prev_pt = ring[0].copy()
+        outer_layers.append((float(z_val), ring, p))
+
+    if len(outer_layers) < 2:
+        return None
+
     verts, faces = [], []
-    L = len(layers_list)
-    for z_val, ring, _ in layers_list:
+    L = len(outer_layers)
+    for z_val, ring, _ in outer_layers:
         for pt in ring:
             verts.append([float(pt[0]), float(pt[1]), float(z_val)])
     for li in range(L - 1):
@@ -3217,16 +3061,176 @@ def _build_loft_mesh(layers_list, n_samples: int, cap_bottom: bool = True, cap_t
             inx = (i + 1) % n_samples
             faces.append([b0 + i, b0 + inx, b1 + inx])
             faces.append([b0 + i, b1 + inx, b1 + i])
-    if cap_bottom:
-        _add_cap_faces(verts, faces, layers_list[0][2], layers_list[0][0], is_bottom=True)
-    if cap_top:
-        _add_cap_faces(verts, faces, layers_list[-1][2], layers_list[-1][0], is_bottom=False)
+
+    use_hollow = (not bool(solid_fill)) and float(shell_thickness_mm) > 0.5
+    cav_layers = []
+    if use_hollow:
+        thk = float(shell_thickness_mm)
+        z0, zt = outer_layers[0][0], outer_layers[-1][0]
+        z_min_c = z0 + (thk if include_bottom else 0.0)
+        z_max_c = zt - (thk if include_top else 0.0)
+        if z_max_c > z_min_c + 0.5:
+            prev_in = None
+            for z_val, _, p_out in outer_layers:
+                if z_val < z_min_c - 1e-6 or z_val > z_max_c + 1e-6:
+                    continue
+                p_cav = _largest_polygon(p_out.buffer(-thk, join_style=2))
+                if p_cav is None:
+                    continue
+                r_cav = _resample_closed_ring_uniform(p_cav.exterior.coords, n_samples=n_samples, ref_pt=prev_in, want_ccw=True)
+                if len(r_cav) != n_samples:
+                    continue
+                prev_in = r_cav[0].copy()
+                cav_layers.append((z_val, r_cav, p_cav))
+        if len(cav_layers) < 2:
+            use_hollow = False
+
+    if use_hollow:
+        # 내벽 로프트 (안쪽 법선)
+        off = len(verts)
+        Lc = len(cav_layers)
+        for z_val, r_cav, _ in cav_layers:
+            for pt in r_cav:
+                verts.append([float(pt[0]), float(pt[1]), float(z_val)])
+        for li in range(Lc - 1):
+            b0, b1 = off + li * n_samples, off + (li + 1) * n_samples
+            for i in range(n_samples):
+                inx = (i + 1) % n_samples
+                faces.append([b0 + i, b1 + inx, b0 + inx])
+                faces.append([b0 + i, b1 + i, b1 + inx])
+
+        # 바닥 마감: include_bottom=True이면 바닥 전체 닫고 내부 바닥도 닫음, False이면 벽 두께 링만 닫음
+        if include_bottom:
+            _add_cap_faces(verts, faces, outer_layers[0][2], outer_layers[0][0], is_bottom=True)
+            _add_cap_faces(verts, faces, cav_layers[0][2], cav_layers[0][0], is_bottom=False)
+        else:
+            rim_bot = outer_layers[0][2].difference(cav_layers[0][2])
+            _add_cap_faces(verts, faces, rim_bot, outer_layers[0][0], is_bottom=True)
+
+        # 윗면 마감: include_top=True이면 윗면 전체 닫고 내부 천장도 닫음, False이면 벽 두께 링만 닫음
+        if include_top:
+            _add_cap_faces(verts, faces, outer_layers[-1][2], outer_layers[-1][0], is_bottom=False)
+            _add_cap_faces(verts, faces, cav_layers[-1][2], cav_layers[-1][0], is_bottom=True)
+        else:
+            rim_top = outer_layers[-1][2].difference(cav_layers[-1][2])
+            _add_cap_faces(verts, faces, rim_top, outer_layers[-1][0], is_bottom=False)
+    else:
+        if include_bottom:
+            _add_cap_faces(verts, faces, outer_layers[0][2], outer_layers[0][0], is_bottom=True)
+        if include_top:
+            _add_cap_faces(verts, faces, outer_layers[-1][2], outer_layers[-1][0], is_bottom=False)
+
+    if not faces:
+        return None
     m = trimesh.Trimesh(vertices=np.asarray(verts, dtype=float), faces=np.asarray(faces, dtype=np.int64), process=True)
     try:
         m.merge_vertices()
     except Exception:
         pass
     return m
+
+
+def _transform_z_polys(z_poly_list, center_xy, rz_deg: float, dx: float, dy: float, dz: float):
+    """(z, Polygon) 리스트에 동일한 Z회전(중심 기준) 및 X/Y/Z 이동 적용."""
+    from shapely.affinity import rotate, translate
+    out = []
+    cx, cy = float(center_xy[0]), float(center_xy[1])
+    for z_val, poly in z_poly_list:
+        p = poly
+        if abs(float(rz_deg)) > 1e-9:
+            p = rotate(p, float(rz_deg), origin=(cx, cy), use_radians=False)
+        if abs(float(dx)) > 1e-9 or abs(float(dy)) > 1e-9:
+            p = translate(p, xoff=float(dx), yoff=float(dy))
+        out.append((float(z_val) + float(dz), p))
+    return out
+
+
+def _split_z_polys_at_z(z_poly_list, cut_z: float):
+    """(z, Polygon) 리스트를 cut_z에서 하부/상부로 분할 (경계면 보간 포함)."""
+    lo = [x for x in z_poly_list if x[0] < cut_z - 1e-6]
+    hi = [x for x in z_poly_list if x[0] > cut_z + 1e-6]
+    at = [x for x in z_poly_list if abs(x[0] - cut_z) <= 1e-6]
+    if at:
+        p_cut = at[0][1]
+    elif lo and hi:
+        # 인접 두 레이어의 가장 가까운 단면 사용
+        p_cut = lo[-1][1] if abs(cut_z - lo[-1][0]) <= abs(hi[0][0] - cut_z) else hi[0][1]
+    else:
+        return z_poly_list, []
+    part_lo = lo + [(float(cut_z), p_cut)] if lo else []
+    part_hi = [(float(cut_z), p_cut)] + hi if hi else []
+    return part_lo, part_hi
+
+
+def split_formwork_from_layers(
+    z_poly_list,
+    cut_x=None,
+    cut_y=None,
+    cut_z=None,
+    solid_fill: bool = True,
+    shell_thickness_mm: float = 15.0,
+    include_bottom: bool = True,
+    include_top: bool = True,
+    n_samples: int = 128,
+):
+    """2D 레이어 폴리곤을 X/Y 반평면 박스 및 Z 높이로 직접 분할한 뒤, 각 조각을 일체형 3D 솔리드/속빈 쉘로 로프트."""
+    from shapely.geometry import box as shapely_box
+
+    if not z_poly_list or len(z_poly_list) < 2:
+        return []
+
+    BIG = 1e6
+    # 1) X, Y 반평면 클리핑
+    xy_groups = [("", z_poly_list)]
+    for axis_name, cut_val in [("X", cut_x), ("Y", cut_y)]:
+        if cut_val is None:
+            continue
+        c = float(cut_val)
+        next_groups = []
+        for lbl, zp_list in xy_groups:
+            if axis_name == "X":
+                b_l = shapely_box(-BIG, -BIG, c, BIG)
+                b_h = shapely_box(c, -BIG, BIG, BIG)
+            else:
+                b_l = shapely_box(-BIG, -BIG, BIG, c)
+                b_h = shapely_box(-BIG, c, BIG, BIG)
+            for tag_idx, clip_box in [("1", b_l), ("2", b_h)]:
+                clipped = []
+                for z_val, poly in zp_list:
+                    cp = _largest_polygon(poly.intersection(clip_box))
+                    if cp is not None:
+                        clipped.append((z_val, cp))
+                if len(clipped) >= 2:
+                    tag = f"{axis_name}{tag_idx}"
+                    next_groups.append((f"{lbl}_{tag}" if lbl else tag, clipped))
+        xy_groups = next_groups
+
+    # 2) Z 높이 분할
+    z_groups = []
+    for lbl, zp_list in xy_groups:
+        if cut_z is not None:
+            lo, hi = _split_z_polys_at_z(zp_list, float(cut_z))
+            if len(lo) >= 2:
+                z_groups.append((f"{lbl}_Z1" if lbl else "Z1", lo))
+            if len(hi) >= 2:
+                z_groups.append((f"{lbl}_Z2" if lbl else "Z2", hi))
+        else:
+            z_groups.append((lbl if lbl else "ALL", zp_list))
+
+    # 3) 각 분할 조각을 일체형 3D 메시로 로프트 (가로/세로 절단면도 wall_thickness_mm로 일체형 마감!)
+    final_parts = []
+    for lbl, zp_list in z_groups:
+        m = _build_loft_mesh_from_polys(
+            zp_list,
+            n_samples=n_samples,
+            solid_fill=bool(solid_fill),
+            shell_thickness_mm=float(shell_thickness_mm),
+            include_bottom=bool(include_bottom),
+            include_top=bool(include_top),
+        )
+        if m is not None and len(m.faces) > 0:
+            final_parts.append((lbl, m))
+    return final_parts
 
 
 def generate_inner_formwork_from_paths(
@@ -3241,6 +3245,7 @@ def generate_inner_formwork_from_paths(
     include_bottom: bool = True,
     include_top: bool = True,
 ):
+    """반환: (표시/저장용 최종 메시, 원본 (z, Polygon) 리스트)"""
     if not paths_items:
         raise ValueError("먼저 슬라이싱을 실행해 TCP 경로를 생성해 주세요.")
 
@@ -3277,8 +3282,7 @@ def generate_inner_formwork_from_paths(
         raise ValueError("3D 내부 거푸집을 생성하려면 최소 2개 이상의 닫힌 슬라이싱 레이어가 필요합니다.")
     layer_polys.sort(key=lambda x: x[0])
 
-    inset_layers = []
-    prev_start = None
+    z_poly_list = []
     d_in = max(float(inset_mm), 0.0)
     for z_val, poly in layer_polys:
         p_in = poly.buffer(-d_in, join_style=1) if d_in > 1e-6 else poly
@@ -3286,73 +3290,29 @@ def generate_inner_formwork_from_paths(
         if p_in is None:
             continue
         p_in = _round_polygon_corners(p_in, corner_round_mm)
-        ring = _resample_closed_ring_uniform(p_in.exterior.coords, n_samples=n_samples, ref_pt=prev_start, want_ccw=True)
-        if len(ring) != n_samples:
-            continue
-        prev_start = ring[0].copy()
-        inset_layers.append((z_val, ring, p_in))
+        z_poly_list.append((float(z_val), p_in))
 
-    if len(inset_layers) < 2:
+    if len(z_poly_list) < 2:
         raise ValueError(f"안쪽 오프셋({d_in:.1f}mm) 결과 유효한 단면이 부족합니다. 값을 줄여 주세요.")
 
     if float(bottom_extra_mm) > 1e-6:
-        z0, r0, p0 = inset_layers[0]
-        inset_layers.insert(0, (z0 - float(bottom_extra_mm), r0.copy(), p0))
+        z0, p0 = z_poly_list[0]
+        z_poly_list.insert(0, (z0 - float(bottom_extra_mm), p0))
     if float(top_extra_mm) > 1e-6:
-        zt, rt, pt = inset_layers[-1]
-        inset_layers.append((zt + float(top_extra_mm), rt.copy(), pt))
+        zt, pt = z_poly_list[-1]
+        z_poly_list.append((zt + float(top_extra_mm), pt))
 
-    # 분할 시 정확한 폐곡선 절단을 위해 항상 닫힌 기준 솔리드(outer_closed, cav_closed)를 보관
-    outer_closed = _build_loft_mesh(inset_layers, n_samples, cap_bottom=True, cap_top=True)
-    outer_vis = _build_loft_mesh(inset_layers, n_samples, cap_bottom=bool(include_bottom), cap_top=bool(include_top))
-
-    cav_closed = None
-    cav_vis = None
-    if (not bool(solid_fill)) and float(shell_thickness_mm) > 0.5:
-        thk = float(shell_thickness_mm)
-        z_min_c = inset_layers[0][0] + (thk if include_bottom else 0.0)
-        z_max_c = inset_layers[-1][0] - (thk if include_top else 0.0)
-        if z_max_c > z_min_c + 1.0:
-            cav_layers = []
-            prev_in = None
-            for z_val, _, p_out in inset_layers:
-                if z_val < z_min_c - 1e-6 or z_val > z_max_c + 1e-6:
-                    continue
-                p_cav = _largest_polygon(p_out.buffer(-thk, join_style=1))
-                if p_cav is None:
-                    continue
-                r_cav = _resample_closed_ring_uniform(p_cav.exterior.coords, n_samples=n_samples, ref_pt=prev_in, want_ccw=True)
-                if len(r_cav) != n_samples:
-                    continue
-                prev_in = r_cav[0].copy()
-                cav_layers.append((z_val, r_cav, p_cav))
-            if len(cav_layers) >= 2:
-                cav_closed = _build_loft_mesh(cav_layers, n_samples, cap_bottom=True, cap_top=True)
-                cav_vis = _build_loft_mesh(cav_layers, n_samples, cap_bottom=bool(include_bottom), cap_top=bool(include_top))
-
-    if cav_vis is not None and len(cav_vis.faces) > 0:
-        c_inv = cav_vis.copy()
-        c_inv.invert()
-        parts_list = [outer_vis, c_inv]
-        if not include_bottom:
-            rv, rf = [], []
-            _add_cap_faces(rv, rf, inset_layers[0][2].difference(cav_layers[0][2]), inset_layers[0][0], is_bottom=True)
-            if rf:
-                parts_list.append(trimesh.Trimesh(vertices=np.asarray(rv, dtype=float), faces=np.asarray(rf, dtype=np.int64), process=True))
-        if not include_top:
-            rv, rf = [], []
-            _add_cap_faces(rv, rf, inset_layers[-1][2].difference(cav_layers[-1][2]), inset_layers[-1][0], is_bottom=False)
-            if rf:
-                parts_list.append(trimesh.Trimesh(vertices=np.asarray(rv, dtype=float), faces=np.asarray(rf, dtype=np.int64), process=True))
-        final_mesh = trimesh.util.concatenate(parts_list)
-        try:
-            final_mesh.merge_vertices()
-        except Exception:
-            pass
-    else:
-        final_mesh = outer_vis
-
-    return final_mesh, outer_closed, cav_closed
+    final_mesh = _build_loft_mesh_from_polys(
+        z_poly_list,
+        n_samples=n_samples,
+        solid_fill=bool(solid_fill),
+        shell_thickness_mm=float(shell_thickness_mm),
+        include_bottom=bool(include_bottom),
+        include_top=bool(include_top),
+    )
+    if final_mesh is None:
+        raise ValueError("거푸집 메시 생성에 실패했습니다.")
+    return final_mesh, z_poly_list
 
 
 def build_formwork_preview_fig(buf, fw_mesh, opacity=0.55, show_model=False, model_mesh=None,
@@ -3427,7 +3387,7 @@ if "last_uploaded_name" not in st.session_state:
     st.session_state.last_uploaded_name = None
 
 for _fw_k, _fw_v in {
-    "formwork_mesh_raw": None, "formwork_mesh_solid_raw": None, "formwork_mesh_cavity_raw": None,
+    "formwork_mesh_raw": None, "formwork_z_polys_raw": None,
     "formwork_stl_name": None,
     "formwork_dx": 0.0, "formwork_dy": 0.0, "formwork_dz": 0.0, "formwork_rz": 0.0,
     "formwork_opacity": 0.65, "formwork_show_model": False,
@@ -4081,7 +4041,7 @@ with st.sidebar.expander("거푸집 STL 자동생성 · 저장 · 불러오기",
 
     if st.button("내부 거푸집 STL 자동 생성", use_container_width=True, disabled=(st.session_state.get("paths_items") is None), key="btn_gen_formwork"):
         try:
-            gen_fw, gen_solid, gen_cav = generate_inner_formwork_from_paths(
+            gen_fw, gen_z_polys = generate_inner_formwork_from_paths(
                 st.session_state.get("paths_items"),
                 inset_mm=float(fw_nozzle_r) + float(fw_extra_gap),
                 n_samples=128,
@@ -4094,8 +4054,7 @@ with st.sidebar.expander("거푸집 STL 자동생성 · 저장 · 불러오기",
                 include_top=bool(fw_inc_top),
             )
             st.session_state.formwork_mesh_raw = gen_fw
-            st.session_state.formwork_mesh_solid_raw = gen_solid
-            st.session_state.formwork_mesh_cavity_raw = gen_cav
+            st.session_state.formwork_z_polys_raw = gen_z_polys
             st.session_state.formwork_stl_name = f"{st.session_state.get('base_name', 'output')}_inner_formwork.stl"
             for _k in ("formwork_dx", "formwork_dy", "formwork_dz", "formwork_rz"):
                 st.session_state[_k] = 0.0
@@ -4119,8 +4078,7 @@ with st.sidebar.expander("거푸집 STL 자동생성 · 저장 · 불러오기",
             try:
                 loaded_m = load_floor_mesh_from_bytes(fw_up.getvalue())
                 st.session_state.formwork_mesh_raw = loaded_m
-                st.session_state.formwork_mesh_solid_raw = loaded_m
-                st.session_state.formwork_mesh_cavity_raw = None
+                st.session_state.formwork_z_polys_raw = None
                 st.session_state.formwork_stl_name = fw_up.name
                 for _k in ("formwork_dx", "formwork_dy", "formwork_dz", "formwork_rz"):
                     st.session_state[_k] = 0.0
@@ -5221,8 +5179,7 @@ with center_col:
             st.info("G-code 생성 후 표시됩니다.")
     elif current_view == "거푸집 대입":
         fw_raw = st.session_state.get("formwork_mesh_raw")
-        fw_solid_raw = st.session_state.get("formwork_mesh_solid_raw") or fw_raw
-        fw_cav_raw = st.session_state.get("formwork_mesh_cavity_raw")
+        fw_z_polys_raw = st.session_state.get("formwork_z_polys_raw")
         buf_fw = st.session_state.get("paths_anim_buf", {})
 
         fc1, fc2, fc3, fc4, fc5 = st.columns(5)
@@ -5250,8 +5207,6 @@ with center_col:
         st.session_state.formwork_show_model = ba3.checkbox("원본 모델 함께 표시", value=bool(st.session_state.formwork_show_model), key="pv_fw_show_model")
 
         fw_tr = None
-        fw_solid_tr = None
-        fw_cav_tr = None
         split_parts = None
         cut_planes = {}
         if fw_raw is not None:
@@ -5260,22 +5215,13 @@ with center_col:
             dz_v = float(st.session_state.formwork_dz)
             rz_v = float(st.session_state.formwork_rz)
             fw_tr = _apply_translation_to_mesh(_apply_rotation_about_centroid(fw_raw, rz_deg=rz_v), dx=dx_v, dy=dy_v, dz=dz_v)
-            fw_solid_tr = _apply_translation_to_mesh(_apply_rotation_about_centroid(fw_solid_raw, rz_deg=rz_v), dx=dx_v, dy=dy_v, dz=dz_v)
-            if fw_cav_raw is not None:
-                c_ref = np.asarray(fw_solid_raw.bounding_box.centroid, dtype=float)
-                T1 = trimesh.transformations.translation_matrix(-c_ref)
-                T2 = trimesh.transformations.translation_matrix(c_ref)
-                Rz = trimesh.transformations.rotation_matrix(np.deg2rad(rz_v), [0, 0, 1])
-                fw_cav_tr = fw_cav_raw.copy()
-                fw_cav_tr.apply_transform(T2 @ Rz @ T1)
-                fw_cav_tr.apply_translation([dx_v, dy_v, dz_v])
 
             ba4.download_button(label="현재 위치 거푸집 STL 저장", data=trimesh.exchange.stl.export_stl(fw_tr),
                                 file_name=f"{Path(st.session_state.get('formwork_stl_name') or 'inner_formwork.stl').stem}_placed.stl",
                                 mime="model/stl", use_container_width=True, key="btn_dl_formwork_placed")
 
-            fb_tr = np.asarray(fw_solid_tr.bounds, dtype=float)
-            fext = np.asarray(fw_solid_tr.extents, dtype=float)
+            fb_tr = np.asarray(fw_tr.bounds, dtype=float)
+            fext = np.asarray(fw_tr.extents, dtype=float)
             with st.expander(f"거푸집 분할 절단 (FDM 베드용) — 현재 크기: X {fext[0]:.1f} × Y {fext[1]:.1f} × Z {fext[2]:.1f} mm", expanded=True):
                 sc1, sc2, sc3 = st.columns(3)
                 en_x = sc1.checkbox("X축 절단", value=bool(st.session_state.fw_split_enable_x), key="ui_fw_en_x")
@@ -5307,13 +5253,20 @@ with center_col:
                     if st.session_state.fw_split_show_planes:
                         cut_planes = {"x": cx, "y": cy, "z": cz}
                     try:
-                        split_parts = split_formwork_mesh(
-                            fw_solid_tr, cut_x=cx, cut_y=cy, cut_z=cz,
-                            cavity_mesh=fw_cav_tr,
-                            wall_thickness_mm=float(st.session_state.get("fw_shell_thickness_mm", 15.0)),
-                            include_bottom=bool(st.session_state.get("fw_include_bottom", True)),
-                            include_top=bool(st.session_state.get("fw_include_top", True)),
-                        )
+                        if fw_z_polys_raw is not None:
+                            c_raw = np.asarray(fw_raw.bounding_box.centroid, dtype=float)
+                            zp_tr = _transform_z_polys(fw_z_polys_raw, c_raw[:2], rz_v, dx_v, dy_v, dz_v)
+                            split_parts = split_formwork_from_layers(
+                                zp_tr,
+                                cut_x=cx, cut_y=cy, cut_z=cz,
+                                solid_fill=bool(st.session_state.get("fw_solid_fill", True)),
+                                shell_thickness_mm=float(st.session_state.get("fw_shell_thickness_mm", 15.0)),
+                                include_bottom=bool(st.session_state.get("fw_include_bottom", True)),
+                                include_top=bool(st.session_state.get("fw_include_top", True)),
+                                n_samples=128,
+                            )
+                        else:
+                            st.warning("외부에서 불러온 STL은 분할 시 '내부 거푸집 STL 자동 생성'으로 생성한 모델을 사용해 주세요.")
                         stem_fw = Path(st.session_state.get("formwork_stl_name") or "inner_formwork.stl").stem
                         if split_parts:
                             import io as _io, zipfile as _zipfile
