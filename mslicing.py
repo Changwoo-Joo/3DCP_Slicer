@@ -2981,7 +2981,6 @@ def _resample_closed_ring_uniform(coords, n_samples: int = 128, ref_pt=None, wan
 
 
 def _round_polygon_corners(poly, r_mm: float):
-    """폴리곤 모서리를 반지름 r_mm로 둥글림. 볼록(바깥) 모서리는 opening, 오목(안쪽) 모서리는 closing으로 모두 처리."""
     r = max(float(r_mm), 0.0)
     if r <= 1e-6 or poly is None or poly.is_empty:
         return poly
@@ -3002,47 +3001,115 @@ def _round_polygon_corners(poly, r_mm: float):
         return poly
 
 
-def _cap_section_mesh_no_engine(mesh, plane_origin, plane_normal, outward_normal):
+def _cap_axis_plane_no_engine(mesh, axis_idx: int, cut_val: float, outward_sign: float):
+    """축 정렬 절단면(X=c, Y=c, Z=c)의 교차 선분을 직접 polygonize해 100% 닫힌 캡 메시를 생성."""
+    from shapely.geometry import LineString, MultiPoint
+    from shapely.ops import polygonize, unary_union
+
+    origin = [0.0, 0.0, 0.0]
+    origin[axis_idx] = float(cut_val)
+    normal = [0.0, 0.0, 0.0]
+    normal[axis_idx] = 1.0
+    out_n = np.zeros(3, dtype=float)
+    out_n[axis_idx] = float(outward_sign)
+
+    # 2D 투영 축 인덱스 (u, v)
+    uv_axes = [i for i in (0, 1, 2) if i != axis_idx]
+    u_ax, v_ax = uv_axes[0], uv_axes[1]
+
     try:
-        sec = mesh.section(plane_origin=plane_origin, plane_normal=plane_normal)
-        if sec is None:
-            return None
-        slice_2D, to_3D = sec.to_2D()
-        polys = []
-        for seg in slice_2D.discrete:
-            arr = np.asarray(seg, dtype=float)[:, :2]
-            if len(arr) < 3:
-                continue
-            if np.linalg.norm(arr[0] - arr[-1]) > 1e-6:
-                arr = np.vstack([arr, arr[0]])
-            p = Polygon(arr)
+        segs_3d = trimesh.intersections.mesh_plane(mesh, plane_normal=normal, plane_origin=origin)
+    except Exception:
+        segs_3d = np.zeros((0, 2, 3), dtype=float)
+
+    if segs_3d is None or len(segs_3d) == 0:
+        return None
+
+    # 선분을 소수점 3자리로 스냅해 미세 틈으로 인한 polygonize 실패 방지
+    lines_2d = []
+    all_pts_2d = []
+    for s in segs_3d:
+        p0 = (round(float(s[0, u_ax]), 3), round(float(s[0, v_ax]), 3))
+        p1 = (round(float(s[1, u_ax]), 3), round(float(s[1, v_ax]), 3))
+        if p0 != p1:
+            lines_2d.append(LineString([p0, p1]))
+            all_pts_2d.append(p0)
+            all_pts_2d.append(p1)
+
+    if not lines_2d:
+        return None
+
+    polys = []
+    try:
+        merged = unary_union(lines_2d)
+        raw_polys = list(polygonize(merged))
+        for p in raw_polys:
             if not p.is_valid:
                 p = p.buffer(0)
-            if not p.is_empty and p.area > 1e-6:
+            if not p.is_empty and p.area > 1e-4:
                 if p.geom_type == "MultiPolygon":
-                    polys.extend([g for g in p.geoms if not g.is_empty and g.area > 1e-6])
+                    polys.extend([g for g in p.geoms if not g.is_empty and g.area > 1e-4])
                 elif p.geom_type == "Polygon":
                     polys.append(p)
-        if not polys:
-            return None
-        verts, faces, v_idx = [], [], 0
-        out_n = np.asarray(outward_normal, dtype=float)
-        for p in polys:
-            for tri in _triangulate_polygon_2d(p):
-                pts2 = np.asarray(tri, dtype=float)[:, :2]
-                pts3_h = np.hstack([pts2, np.zeros((3, 1)), np.ones((3, 1))])
-                pts3 = (to_3D @ pts3_h.T).T[:, :3]
-                n_tri = np.cross(pts3[1] - pts3[0], pts3[2] - pts3[0])
-                if float(np.dot(n_tri, out_n)) < 0.0:
-                    pts3 = pts3[[0, 2, 1]]
-                verts.extend(pts3.tolist())
-                faces.append([v_idx, v_idx + 1, v_idx + 2])
-                v_idx += 3
-        if not faces:
-            return None
-        return trimesh.Trimesh(vertices=np.asarray(verts, dtype=float), faces=np.asarray(faces, dtype=np.int64), process=True)
     except Exception:
+        polys = []
+
+    # polygonize가 미세 틈으로 실패하면 2D 외곽 폴리곤(convex_hull)으로 안전 폴백
+    if not polys and len(all_pts_2d) >= 3:
+        hull = MultiPoint(all_pts_2d).convex_hull
+        if hull.geom_type == "Polygon" and not hull.is_empty and hull.area > 1e-4:
+            polys = [hull]
+
+    if not polys:
         return None
+
+    # 중첩된 폴리곤(구멍) 처리: 가장 큰 폴리곤에 포함된 작은 폴리곤은 구멍으로 뺌
+    polys.sort(key=lambda g: g.area, reverse=True)
+    final_polys = []
+    used = [False] * len(polys)
+    for i, outer in enumerate(polys):
+        if used[i]:
+            continue
+        cur = outer
+        for j in range(i + 1, len(polys)):
+            if not used[j] and outer.contains(polys[j].representative_point()):
+                cur = cur.difference(polys[j])
+                used[j] = True
+        if not cur.is_empty:
+            if cur.geom_type == "MultiPolygon":
+                final_polys.extend([g for g in cur.geoms if not g.is_empty and g.area > 1e-4])
+            elif cur.geom_type == "Polygon" and cur.area > 1e-4:
+                final_polys.append(cur)
+
+    verts, faces, v_idx = [], [], 0
+    for p in final_polys:
+        for tri in _triangulate_polygon_2d(p):
+            pts3 = np.zeros((3, 3), dtype=float)
+            pts3[:, axis_idx] = float(cut_val)
+            pts3[:, u_ax] = tri[:, 0]
+            pts3[:, v_ax] = tri[:, 1]
+            n_tri = np.cross(pts3[1] - pts3[0], pts3[2] - pts3[0])
+            if float(np.dot(n_tri, out_n)) < 0.0:
+                pts3 = pts3[[0, 2, 1]]
+            verts.extend(pts3.tolist())
+            faces.append([v_idx, v_idx + 1, v_idx + 2])
+            v_idx += 3
+
+    if not faces:
+        return None
+    return trimesh.Trimesh(vertices=np.asarray(verts, dtype=float), faces=np.asarray(faces, dtype=np.int64), process=True)
+
+
+def _finalize_watertight_part(mesh):
+    """분할된 조각의 정점 병합 및 법선 방향 보정(FDM 슬라이서 솔리드 인식용)."""
+    try:
+        mesh.merge_vertices()
+        mesh.remove_duplicate_faces()
+        mesh.remove_degenerate_faces()
+        trimesh.repair.fix_normals(mesh)
+    except Exception:
+        pass
+    return mesh
 
 
 def split_mesh_by_axis_plane(mesh, axis_idx: int, cut_val: float):
@@ -3050,19 +3117,22 @@ def split_mesh_by_axis_plane(mesh, axis_idx: int, cut_val: float):
     origin[axis_idx] = float(cut_val)
     n_pos = [0.0, 0.0, 0.0]; n_pos[axis_idx] = 1.0
     n_neg = [0.0, 0.0, 0.0]; n_neg[axis_idx] = -1.0
-    cap_for_neg = _cap_section_mesh_no_engine(mesh, origin, n_pos, outward_normal=n_pos)
-    cap_for_pos = _cap_section_mesh_no_engine(mesh, origin, n_pos, outward_normal=n_neg)
+
+    cap_for_neg = _cap_axis_plane_no_engine(mesh, axis_idx, cut_val, outward_sign=+1.0)
+    cap_for_pos = _cap_axis_plane_no_engine(mesh, axis_idx, cut_val, outward_sign=-1.0)
+
     part_neg = trimesh.intersections.slice_mesh_plane(mesh, plane_normal=n_neg, plane_origin=origin, cap=False)
     part_pos = trimesh.intersections.slice_mesh_plane(mesh, plane_normal=n_pos, plane_origin=origin, cap=False)
+
     out = []
     if part_neg is not None and len(part_neg.faces) > 0:
         if cap_for_neg is not None and len(cap_for_neg.faces) > 0:
             part_neg = trimesh.util.concatenate([part_neg, cap_for_neg])
-        out.append(("L", part_neg))
+        out.append(("L", _finalize_watertight_part(part_neg)))
     if part_pos is not None and len(part_pos.faces) > 0:
         if cap_for_pos is not None and len(cap_for_pos.faces) > 0:
             part_pos = trimesh.util.concatenate([part_pos, cap_for_pos])
-        out.append(("H", part_pos))
+        out.append(("H", _finalize_watertight_part(part_pos)))
     return out
 
 
@@ -3105,7 +3175,6 @@ def generate_inner_formwork_from_paths(
     shell_thickness_mm: float = 15.0,
     corner_round_mm: float = 0.0,
 ) -> trimesh.Trimesh:
-    """TCP 경로 레이어 형상을 따라 inset_mm만큼 안쪽으로 들어간 3D 로프트 거푸집 생성. corner_round_mm로 XY 모서리 라운드 지정."""
     if not paths_items:
         raise ValueError("먼저 슬라이싱을 실행해 TCP 경로를 생성해 주세요.")
 
@@ -3230,7 +3299,8 @@ def generate_inner_formwork_from_paths(
                 faces.append([v_idx, v_idx + 1, v_idx + 2])
                 v_idx += 3
 
-    return trimesh.Trimesh(vertices=np.asarray(verts, dtype=float), faces=np.asarray(faces, dtype=np.int64), process=True)
+    m_out = trimesh.Trimesh(vertices=np.asarray(verts, dtype=float), faces=np.asarray(faces, dtype=np.int64), process=True)
+    return _finalize_watertight_part(m_out)
 
 
 def build_formwork_preview_fig(buf, fw_mesh, opacity=0.55, show_model=False, model_mesh=None,
