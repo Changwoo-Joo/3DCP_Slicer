@@ -3032,7 +3032,7 @@ def generate_formwork_stl_from_mesh(
                 seg3d = (to_3D @ np.hstack([seg_arr, np.zeros((len(seg_arr), 1)), np.ones((len(seg_arr), 1))]).T).T[:, :3]
                 segs_3d.append(seg3d)
             if segs_3d:
-                polys = build_polygons_from_segments(segs_3d)
+                polys = _build_polygons_from_segments(segs_3d)
     except Exception:
         polys = []
 
@@ -4946,8 +4946,8 @@ with center_col:
 
         fw_tr = None
         if fw_raw is not None:
-            fw_tr = apply_rotation_about_centroid(fw_raw, rz_deg=float(st.session_state.formwork_rz))
-            fw_tr = apply_translation_to_mesh(
+            fw_tr = _apply_rotation_about_centroid(fw_raw, rz_deg=float(st.session_state.formwork_rz))
+            fw_tr = _apply_translation_to_mesh(
                 fw_tr,
                 dx=float(st.session_state.formwork_dx),
                 dy=float(st.session_state.formwork_dy),
