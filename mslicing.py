@@ -2918,7 +2918,6 @@ def _densify_ring_2d(coords, max_seg_len: float) -> np.ndarray:
 def _triangulate_polygon_2d(poly: Polygon):
     """외부 엔진 없이 Shapely만으로 2D 폴리곤 삼각분할."""
     from shapely.ops import triangulate
-
     if poly.is_empty or poly.area <= 1e-9:
         return []
     tris_2d = []
@@ -2932,7 +2931,6 @@ def _triangulate_polygon_2d(poly: Polygon):
                     tris_2d.append(np.asarray(t.exterior.coords[:3], dtype=float))
     except Exception:
         tris_2d = []
-
     if not tris_2d:
         minx, miny, maxx, maxy = poly.bounds
         span = max(maxx - minx, maxy - miny, 1.0)
@@ -2950,23 +2948,18 @@ def _triangulate_polygon_2d(poly: Polygon):
 
 
 def _resample_closed_ring_uniform(coords, n_samples: int = 128, ref_pt=None, want_ccw: bool = True) -> np.ndarray:
-    """폐곡선 링을 균일 간격 n_samples개 점으로 리샘플링하고 방향/시작점을 정렬."""
     pts = np.asarray(coords, dtype=float)[:, :2]
     if len(pts) < 3:
         return np.zeros((0, 2), dtype=float)
     if np.linalg.norm(pts[0] - pts[-1]) > 1e-9:
         pts = np.vstack([pts, pts[0]])
-
     area2 = float(np.sum(pts[:-1, 0] * pts[1:, 1] - pts[1:, 0] * pts[:-1, 1]))
-    is_ccw = area2 > 0.0
-    if is_ccw != want_ccw:
+    if (area2 > 0.0) != want_ccw:
         pts = pts[::-1]
-
     seg_lens = np.linalg.norm(np.diff(pts, axis=0), axis=1)
     total = float(np.sum(seg_lens))
     if total <= 1e-9:
         return np.zeros((0, 2), dtype=float)
-
     cum = np.concatenate([[0.0], np.cumsum(seg_lens)])
     targets = np.linspace(0.0, total, n_samples, endpoint=False)
     out = np.zeros((n_samples, 2), dtype=float)
@@ -2977,21 +2970,39 @@ def _resample_closed_ring_uniform(coords, n_samples: int = 128, ref_pt=None, wan
         d = seg_lens[j]
         alpha = (t - cum[j]) / d if d > 1e-12 else 0.0
         out[idx] = pts[j] * (1.0 - alpha) + pts[j + 1] * alpha
-
     if ref_pt is not None:
         dists = np.linalg.norm(out - np.asarray(ref_pt, dtype=float)[:2], axis=1)
         shift = int(np.argmin(dists))
-        if shift > 0:
-            out = np.roll(out, -shift, axis=0)
     else:
         shift = int(np.lexsort((out[:, 1], out[:, 0]))[0])
-        if shift > 0:
-            out = np.roll(out, -shift, axis=0)
+    if shift > 0:
+        out = np.roll(out, -shift, axis=0)
     return out
 
 
-def _cap_section_mesh_no_engine(mesh: trimesh.Trimesh, plane_origin, plane_normal, outward_normal) -> Optional[trimesh.Trimesh]:
-    """외부 엔진 없이 절단면(2D 단면)을 Shapely로 삼각분할해 캡 메시 생성."""
+def _round_polygon_corners(poly, r_mm: float):
+    """폴리곤 모서리를 반지름 r_mm로 둥글림. 볼록(바깥) 모서리는 opening, 오목(안쪽) 모서리는 closing으로 모두 처리."""
+    r = max(float(r_mm), 0.0)
+    if r <= 1e-6 or poly is None or poly.is_empty:
+        return poly
+    try:
+        res = poly.buffer(-r, join_style=1).buffer(r, join_style=1)
+        res = res.buffer(r, join_style=1).buffer(-r, join_style=1)
+        if res.is_empty:
+            return poly
+        if res.geom_type == "MultiPolygon":
+            valid = [g for g in res.geoms if not g.is_empty and g.area > 1e-6]
+            if not valid:
+                return poly
+            res = max(valid, key=lambda g: g.area)
+        if res.geom_type != "Polygon" or res.area <= 1e-6:
+            return poly
+        return res
+    except Exception:
+        return poly
+
+
+def _cap_section_mesh_no_engine(mesh, plane_origin, plane_normal, outward_normal):
     try:
         sec = mesh.section(plane_origin=plane_origin, plane_normal=plane_normal)
         if sec is None:
@@ -3014,10 +3025,7 @@ def _cap_section_mesh_no_engine(mesh: trimesh.Trimesh, plane_origin, plane_norma
                     polys.append(p)
         if not polys:
             return None
-
-        verts = []
-        faces = []
-        v_idx = 0
+        verts, faces, v_idx = [], [], 0
         out_n = np.asarray(outward_normal, dtype=float)
         for p in polys:
             for tri in _triangulate_polygon_2d(p):
@@ -3037,21 +3045,15 @@ def _cap_section_mesh_no_engine(mesh: trimesh.Trimesh, plane_origin, plane_norma
         return None
 
 
-def split_mesh_by_axis_plane(mesh: trimesh.Trimesh, axis_idx: int, cut_val: float):
-    """지정 축(0=X, 1=Y, 2=Z)의 cut_val 평면으로 메시를 두 개(음의 쪽, 양의 쪽)로 분할하고 단면 캡을 씌움."""
+def split_mesh_by_axis_plane(mesh, axis_idx: int, cut_val: float):
     origin = [0.0, 0.0, 0.0]
     origin[axis_idx] = float(cut_val)
-    n_pos = [0.0, 0.0, 0.0]
-    n_pos[axis_idx] = 1.0
-    n_neg = [0.0, 0.0, 0.0]
-    n_neg[axis_idx] = -1.0
-
+    n_pos = [0.0, 0.0, 0.0]; n_pos[axis_idx] = 1.0
+    n_neg = [0.0, 0.0, 0.0]; n_neg[axis_idx] = -1.0
     cap_for_neg = _cap_section_mesh_no_engine(mesh, origin, n_pos, outward_normal=n_pos)
     cap_for_pos = _cap_section_mesh_no_engine(mesh, origin, n_pos, outward_normal=n_neg)
-
     part_neg = trimesh.intersections.slice_mesh_plane(mesh, plane_normal=n_neg, plane_origin=origin, cap=False)
     part_pos = trimesh.intersections.slice_mesh_plane(mesh, plane_normal=n_pos, plane_origin=origin, cap=False)
-
     out = []
     if part_neg is not None and len(part_neg.faces) > 0:
         if cap_for_neg is not None and len(cap_for_neg.faces) > 0:
@@ -3064,15 +3066,9 @@ def split_mesh_by_axis_plane(mesh: trimesh.Trimesh, axis_idx: int, cut_val: floa
     return out
 
 
-def split_formwork_mesh(mesh: trimesh.Trimesh, cut_x=None, cut_y=None, cut_z=None):
-    """X, Y, Z 절단값(None이면 미분할)에 따라 거푸집 메시를 순차 분할하여 [(라벨, 메시), ...] 반환."""
+def split_formwork_mesh(mesh, cut_x=None, cut_y=None, cut_z=None):
     parts = [("", mesh.copy())]
-    axis_specs = [
-        (0, "X", cut_x),
-        (1, "Y", cut_y),
-        (2, "Z", cut_z),
-    ]
-    for axis_idx, axis_name, cut_val in axis_specs:
+    for axis_idx, axis_name, cut_val in [(0, "X", cut_x), (1, "Y", cut_y), (2, "Z", cut_z)]:
         if cut_val is None:
             continue
         next_parts = []
@@ -3081,13 +3077,22 @@ def split_formwork_mesh(mesh: trimesh.Trimesh, cut_x=None, cut_y=None, cut_z=Non
             if cut_val <= b[0, axis_idx] + 1e-4 or cut_val >= b[1, axis_idx] - 1e-4:
                 next_parts.append((lbl, m))
                 continue
-            sub = split_mesh_by_axis_plane(m, axis_idx, float(cut_val))
-            for side, sm in sub:
+            for side, sm in split_mesh_by_axis_plane(m, axis_idx, float(cut_val)):
                 tag = f"{axis_name}{'1' if side == 'L' else '2'}"
-                new_lbl = f"{lbl}_{tag}" if lbl else tag
-                next_parts.append((new_lbl, sm))
+                next_parts.append((f"{lbl}_{tag}" if lbl else tag, sm))
         parts = next_parts
     return [(lbl if lbl else "ALL", m) for lbl, m in parts]
+
+
+def _largest_polygon(g):
+    if g is None or g.is_empty:
+        return None
+    if g.geom_type == "MultiPolygon":
+        valid = [x for x in g.geoms if not x.is_empty and x.area > 1e-6]
+        return max(valid, key=lambda x: x.area) if valid else None
+    if g.geom_type == "Polygon" and g.area > 1e-6:
+        return g
+    return None
 
 
 def generate_inner_formwork_from_paths(
@@ -3098,9 +3103,9 @@ def generate_inner_formwork_from_paths(
     top_extra_mm: float = 0.0,
     solid_fill: bool = True,
     shell_thickness_mm: float = 15.0,
+    corner_round_mm: float = 0.0,
 ) -> trimesh.Trimesh:
-    """슬라이싱된 3D TCP 경로의 각 레이어 형상을 따라 안쪽으로 inset_mm(노즐 반지름)만큼 들어간 3D 내부 거푸집 STL 생성.
-    solid_fill=True이면 내부가 꽉 찬 솔리드 거푸집, False이면 shell_thickness_mm 두께의 속빈 쉘 거푸집을 생성."""
+    """TCP 경로 레이어 형상을 따라 inset_mm만큼 안쪽으로 들어간 3D 로프트 거푸집 생성. corner_round_mm로 XY 모서리 라운드 지정."""
     if not paths_items:
         raise ValueError("먼저 슬라이싱을 실행해 TCP 경로를 생성해 주세요.")
 
@@ -3122,13 +3127,11 @@ def generate_inner_formwork_from_paths(
             p = Polygon(xy)
             if not p.is_valid:
                 p = p.buffer(0)
-            if p.geom_type == "MultiPolygon":
-                p = max(p.geoms, key=lambda g: g.area)
-            if p.is_empty or p.area <= 1e-6:
+            p = _largest_polygon(p)
+            if p is None:
                 continue
         except Exception:
             continue
-
         if layer_polys and abs(layer_polys[-1][0] - z_val) < 1e-3:
             if p.area > layer_polys[-1][1].area:
                 layer_polys[-1] = (z_val, p)
@@ -3137,7 +3140,6 @@ def generate_inner_formwork_from_paths(
 
     if len(layer_polys) < 2:
         raise ValueError("3D 내부 거푸집을 생성하려면 최소 2개 이상의 닫힌 슬라이싱 레이어가 필요합니다.")
-
     layer_polys.sort(key=lambda x: x[0])
 
     inset_layers = []
@@ -3145,15 +3147,10 @@ def generate_inner_formwork_from_paths(
     d_in = max(float(inset_mm), 0.0)
     for z_val, poly in layer_polys:
         p_in = poly.buffer(-d_in, join_style=1) if d_in > 1e-6 else poly
-        if p_in.is_empty:
+        p_in = _largest_polygon(p_in)
+        if p_in is None:
             continue
-        if p_in.geom_type == "MultiPolygon":
-            valid = [g for g in p_in.geoms if not g.is_empty and g.area > 1e-6]
-            if not valid:
-                continue
-            p_in = max(valid, key=lambda g: g.area)
-        if p_in.geom_type != "Polygon" or p_in.area <= 1e-6:
-            continue
+        p_in = _round_polygon_corners(p_in, corner_round_mm)
         ring = _resample_closed_ring_uniform(p_in.exterior.coords, n_samples=n_samples, ref_pt=prev_start, want_ccw=True)
         if len(ring) != n_samples:
             continue
@@ -3161,7 +3158,7 @@ def generate_inner_formwork_from_paths(
         inset_layers.append((z_val, ring, p_in))
 
     if len(inset_layers) < 2:
-        raise ValueError(f"노즐 반지름({d_in:.1f}mm)만큼 안쪽으로 오프셋한 결과 유효한 단면이 부족합니다. 간격을 줄여 주세요.")
+        raise ValueError(f"안쪽 오프셋({d_in:.1f}mm) 결과 유효한 단면이 부족합니다. 값을 줄여 주세요.")
 
     if float(bottom_extra_mm) > 1e-6:
         z0, r0, p0 = inset_layers[0]
@@ -3170,233 +3167,132 @@ def generate_inner_formwork_from_paths(
         zt, rt, pt = inset_layers[-1]
         inset_layers.append((zt + float(top_extra_mm), rt.copy(), pt))
 
-    verts = []
-    faces = []
+    verts, faces = [], []
     L = len(inset_layers)
-
-    # 1) 외벽 정점 및 로프트
     for z_val, ring, _ in inset_layers:
         for pt in ring:
             verts.append([float(pt[0]), float(pt[1]), float(z_val)])
-
     for li in range(L - 1):
-        base0 = li * n_samples
-        base1 = (li + 1) * n_samples
+        b0, b1 = li * n_samples, (li + 1) * n_samples
         for i in range(n_samples):
-            inext = (i + 1) % n_samples
-            v00 = base0 + i
-            v01 = base0 + inext
-            v10 = base1 + i
-            v11 = base1 + inext
-            faces.append([v00, v01, v11])
-            faces.append([v00, v11, v10])
+            inx = (i + 1) % n_samples
+            faces.append([b0 + i, b0 + inx, b1 + inx])
+            faces.append([b0 + i, b1 + inx, b1 + i])
 
-    # 2) 속빈 쉘(solid_fill=False)인 경우 내벽 로프트 + 링 캡
     use_hollow = (not bool(solid_fill)) and float(shell_thickness_mm) > 0.5
     inner_layers = []
     if use_hollow:
         thk = float(shell_thickness_mm)
         prev_in = None
-        ok_all = True
         for z_val, _, p_out in inset_layers:
-            p_cav = p_out.buffer(-thk, join_style=1)
-            if p_cav.is_empty:
-                ok_all = False
-                break
-            if p_cav.geom_type == "MultiPolygon":
-                valid = [g for g in p_cav.geoms if not g.is_empty and g.area > 1e-6]
-                if not valid:
-                    ok_all = False
-                    break
-                p_cav = max(valid, key=lambda g: g.area)
-            if p_cav.geom_type != "Polygon" or p_cav.area <= 1e-6:
-                ok_all = False
+            p_cav = _largest_polygon(p_out.buffer(-thk, join_style=1))
+            if p_cav is None:
+                use_hollow = False
                 break
             r_cav = _resample_closed_ring_uniform(p_cav.exterior.coords, n_samples=n_samples, ref_pt=prev_in, want_ccw=True)
             if len(r_cav) != n_samples:
-                ok_all = False
+                use_hollow = False
                 break
             prev_in = r_cav[0].copy()
             inner_layers.append((z_val, r_cav, p_cav))
-        if not ok_all:
-            use_hollow = False
 
     if use_hollow and len(inner_layers) == L:
-        in_offset = len(verts)
+        off = len(verts)
         for z_val, r_cav, _ in inner_layers:
             for pt in r_cav:
                 verts.append([float(pt[0]), float(pt[1]), float(z_val)])
-        # 내벽은 법선이 안쪽을 향하도록 와인딩 반전
         for li in range(L - 1):
-            base0 = in_offset + li * n_samples
-            base1 = in_offset + (li + 1) * n_samples
+            b0, b1 = off + li * n_samples, off + (li + 1) * n_samples
             for i in range(n_samples):
-                inext = (i + 1) % n_samples
-                v00 = base0 + i
-                v01 = base0 + inext
-                v10 = base1 + i
-                v11 = base1 + inext
-                faces.append([v00, v11, v01])
-                faces.append([v00, v10, v11])
-
+                inx = (i + 1) % n_samples
+                faces.append([b0 + i, b1 + inx, b0 + inx])
+                faces.append([b0 + i, b1 + i, b1 + inx])
         poly_bot = inset_layers[0][2].difference(inner_layers[0][2])
         poly_top = inset_layers[-1][2].difference(inner_layers[-1][2])
     else:
         poly_bot = inset_layers[0][2]
         poly_top = inset_layers[-1][2]
 
-    # 3) 바닥 캡(CW) & 상단 캡(CCW)
     v_idx = len(verts)
-    z_bot = inset_layers[0][0]
-    bot_geoms = [poly_bot] if poly_bot.geom_type == "Polygon" else list(getattr(poly_bot, "geoms", []))
-    for g in bot_geoms:
-        if g.geom_type != "Polygon" or g.is_empty:
-            continue
-        for tri in _triangulate_polygon_2d(g):
-            p0, p1, p2 = tri[0], tri[1], tri[2]
-            cross = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0])
-            if cross < 0:
-                p1, p2 = p2, p1
-            verts.extend([[p0[0], p0[1], z_bot], [p2[0], p2[1], z_bot], [p1[0], p1[1], z_bot]])
-            faces.append([v_idx, v_idx + 1, v_idx + 2])
-            v_idx += 3
-
-    z_top = inset_layers[-1][0]
-    top_geoms = [poly_top] if poly_top.geom_type == "Polygon" else list(getattr(poly_top, "geoms", []))
-    for g in top_geoms:
-        if g.geom_type != "Polygon" or g.is_empty:
-            continue
-        for tri in _triangulate_polygon_2d(g):
-            p0, p1, p2 = tri[0], tri[1], tri[2]
-            cross = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0])
-            if cross < 0:
-                p1, p2 = p2, p1
-            verts.extend([[p0[0], p0[1], z_top], [p1[0], p1[1], z_top], [p2[0], p2[1], z_top]])
-            faces.append([v_idx, v_idx + 1, v_idx + 2])
-            v_idx += 3
+    for g_all, z_cap, is_bottom in [(poly_bot, inset_layers[0][0], True), (poly_top, inset_layers[-1][0], False)]:
+        geoms = [g_all] if g_all.geom_type == "Polygon" else list(getattr(g_all, "geoms", []))
+        for g in geoms:
+            if g.geom_type != "Polygon" or g.is_empty:
+                continue
+            for tri in _triangulate_polygon_2d(g):
+                p0, p1, p2 = tri[0], tri[1], tri[2]
+                cross = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0])
+                if cross < 0:
+                    p1, p2 = p2, p1
+                if is_bottom:
+                    p1, p2 = p2, p1
+                verts.extend([[p0[0], p0[1], z_cap], [p1[0], p1[1], z_cap], [p2[0], p2[1], z_cap]])
+                faces.append([v_idx, v_idx + 1, v_idx + 2])
+                v_idx += 3
 
     return trimesh.Trimesh(vertices=np.asarray(verts, dtype=float), faces=np.asarray(faces, dtype=np.int64), process=True)
 
 
-def build_formwork_preview_fig(
-    buf: dict,
-    fw_mesh: Optional[trimesh.Trimesh],
-    opacity: float = 0.55,
-    show_model: bool = False,
-    model_mesh: Optional[trimesh.Trimesh] = None,
-    split_parts=None,
-    explode_mm: float = 0.0,
-    cut_planes=None,
-    show_offsets: bool = False,
-    height: int = 820,
-) -> go.Figure:
+def build_formwork_preview_fig(buf, fw_mesh, opacity=0.55, show_model=False, model_mesh=None,
+                               split_parts=None, explode_mm=0.0, cut_planes=None, show_offsets=False, height=820):
     fig = go.Figure()
     center_color = PATH_COLOR_LIGHT if show_offsets else PATH_COLOR_DEFAULT
     if buf and len(buf.get("solid", {}).get("x", [])) > 0:
-        fig.add_trace(go.Scatter3d(
-            x=buf["solid"]["x"], y=buf["solid"]["y"], z=buf["solid"]["z"],
-            mode="lines", line=dict(width=4, color=center_color),
-            name="슬라이싱 경로 (TCP)", showlegend=True,
-        ))
+        fig.add_trace(go.Scatter3d(x=buf["solid"]["x"], y=buf["solid"]["y"], z=buf["solid"]["z"],
+                                   mode="lines", line=dict(width=4, color=center_color), name="슬라이싱 경로 (TCP)", showlegend=True))
     if buf and len(buf.get("dot", {}).get("x", [])) > 0:
-        fig.add_trace(go.Scatter3d(
-            x=buf["dot"]["x"], y=buf["dot"]["y"], z=buf["dot"]["z"],
-            mode="lines", line=dict(width=3, dash="dot", color="#FF0000"),
-            name="비출력 이동", showlegend=True,
-        ))
+        fig.add_trace(go.Scatter3d(x=buf["dot"]["x"], y=buf["dot"]["y"], z=buf["dot"]["z"],
+                                   mode="lines", line=dict(width=3, dash="dot", color="#FF0000"), name="비출력 이동", showlegend=True))
     if show_offsets and buf:
-        if len(buf.get("off_l", {}).get("x", [])) > 0:
-            fig.add_trace(go.Scatter3d(
-                x=buf["off_l"]["x"], y=buf["off_l"]["y"], z=buf["off_l"]["z"],
-                mode="lines", line=dict(width=4, color=OFFSET_DARK_GRAY),
-                name="레이어 폭 (좌)", showlegend=True,
-            ))
-        if len(buf.get("off_r", {}).get("x", [])) > 0:
-            fig.add_trace(go.Scatter3d(
-                x=buf["off_r"]["x"], y=buf["off_r"]["y"], z=buf["off_r"]["z"],
-                mode="lines", line=dict(width=4, color=OFFSET_DARK_GRAY),
-                name="레이어 폭 (우)", showlegend=False,
-            ))
+        for key, nm, sl in [("off_l", "레이어 폭 (좌)", True), ("off_r", "레이어 폭 (우)", False)]:
+            if len(buf.get(key, {}).get("x", [])) > 0:
+                fig.add_trace(go.Scatter3d(x=buf[key]["x"], y=buf[key]["y"], z=buf[key]["z"],
+                                           mode="lines", line=dict(width=4, color=OFFSET_DARK_GRAY), name=nm, showlegend=sl))
         if len(buf.get("caps", {}).get("x", [])) > 0:
-            fig.add_trace(go.Scatter3d(
-                x=buf["caps"]["x"], y=buf["caps"]["y"], z=buf["caps"]["z"],
-                mode="lines", line=dict(width=6, color=CAP_COLOR),
-                name="캡 강조", showlegend=False,
-            ))
+            fig.add_trace(go.Scatter3d(x=buf["caps"]["x"], y=buf["caps"]["y"], z=buf["caps"]["z"],
+                                       mode="lines", line=dict(width=6, color=CAP_COLOR), name="캡 강조", showlegend=False))
     if show_model and model_mesh is not None and len(model_mesh.faces) > 0:
         mv, mf = model_mesh.vertices, model_mesh.faces
-        fig.add_trace(go.Mesh3d(
-            x=mv[:, 0], y=mv[:, 1], z=mv[:, 2],
-            i=mf[:, 0], j=mf[:, 1], k=mf[:, 2],
-            color="#94A3B8", opacity=0.25, flatshading=True,
-            name="원본 모델", showlegend=True, hoverinfo="skip",
-        ))
-
+        fig.add_trace(go.Mesh3d(x=mv[:, 0], y=mv[:, 1], z=mv[:, 2], i=mf[:, 0], j=mf[:, 1], k=mf[:, 2],
+                                color="#94A3B8", opacity=0.25, flatshading=True, name="원본 모델", showlegend=True, hoverinfo="skip"))
     palette = ["#D97706", "#2563EB", "#16A34A", "#DC2626", "#9333EA", "#0891B2", "#CA8A04", "#DB2777"]
-    if split_parts and len(split_parts) > 0:
+    light = dict(ambient=0.6, diffuse=0.85, roughness=0.85, specular=0.15)
+    if split_parts:
         all_c = np.asarray(fw_mesh.bounding_box.centroid, dtype=float) if fw_mesh is not None else np.zeros(3)
         for idx, (lbl, pm) in enumerate(split_parts):
             if pm is None or len(pm.faces) == 0:
                 continue
             pv = np.asarray(pm.vertices, dtype=float).copy()
             if float(explode_mm) > 0.0 and len(split_parts) > 1:
-                pc = np.asarray(pm.bounding_box.centroid, dtype=float)
-                dv = pc - all_c
-                shift = np.sign(dv) * float(explode_mm)
-                pv = pv + shift
+                pv = pv + np.sign(np.asarray(pm.bounding_box.centroid, dtype=float) - all_c) * float(explode_mm)
             pf = pm.faces
-            fig.add_trace(go.Mesh3d(
-                x=pv[:, 0], y=pv[:, 1], z=pv[:, 2],
-                i=pf[:, 0], j=pf[:, 1], k=pf[:, 2],
-                color=palette[idx % len(palette)], opacity=float(opacity), flatshading=True,
-                lighting=dict(ambient=0.6, diffuse=0.85, roughness=0.85, specular=0.15),
-                name=f"분할 {idx + 1} ({lbl})", showlegend=True,
-            ))
+            fig.add_trace(go.Mesh3d(x=pv[:, 0], y=pv[:, 1], z=pv[:, 2], i=pf[:, 0], j=pf[:, 1], k=pf[:, 2],
+                                    color=palette[idx % len(palette)], opacity=float(opacity), flatshading=True,
+                                    lighting=light, name=f"분할 {idx + 1} ({lbl})", showlegend=True))
     elif fw_mesh is not None and len(fw_mesh.faces) > 0:
         fv, ff = fw_mesh.vertices, fw_mesh.faces
-        fig.add_trace(go.Mesh3d(
-            x=fv[:, 0], y=fv[:, 1], z=fv[:, 2],
-            i=ff[:, 0], j=ff[:, 1], k=ff[:, 2],
-            color="#D97706", opacity=float(opacity), flatshading=True,
-            lighting=dict(ambient=0.6, diffuse=0.85, roughness=0.85, specular=0.15),
-            name="내부 거푸집 STL", showlegend=True,
-        ))
-
+        fig.add_trace(go.Mesh3d(x=fv[:, 0], y=fv[:, 1], z=fv[:, 2], i=ff[:, 0], j=ff[:, 1], k=ff[:, 2],
+                                color="#D97706", opacity=float(opacity), flatshading=True, lighting=light,
+                                name="내부 거푸집 STL", showlegend=True))
     if cut_planes and fw_mesh is not None and len(fw_mesh.faces) > 0:
         b = np.asarray(fw_mesh.bounds, dtype=float)
         pad = 15.0
-        x0, x1 = b[0, 0] - pad, b[1, 0] + pad
-        y0, y1 = b[0, 1] - pad, b[1, 1] + pad
-        z0, z1 = b[0, 2] - pad, b[1, 2] + pad
+        x0, x1, y0, y1, z0, z1 = b[0, 0] - pad, b[1, 0] + pad, b[0, 1] - pad, b[1, 1] + pad, b[0, 2] - pad, b[1, 2] + pad
         if cut_planes.get("x") is not None:
-            cx = float(cut_planes["x"])
-            fig.add_trace(go.Mesh3d(
-                x=[cx, cx, cx, cx], y=[y0, y1, y1, y0], z=[z0, z0, z1, z1],
-                i=[0, 0], j=[1, 2], k=[2, 3],
-                color="#EF4444", opacity=0.22, name=f"X 절단면 ({cx:.1f}mm)", showlegend=True, hoverinfo="skip",
-            ))
+            c = float(cut_planes["x"])
+            fig.add_trace(go.Mesh3d(x=[c]*4, y=[y0, y1, y1, y0], z=[z0, z0, z1, z1], i=[0, 0], j=[1, 2], k=[2, 3],
+                                    color="#EF4444", opacity=0.22, name=f"X 절단면 ({c:.1f}mm)", showlegend=True, hoverinfo="skip"))
         if cut_planes.get("y") is not None:
-            cy = float(cut_planes["y"])
-            fig.add_trace(go.Mesh3d(
-                x=[x0, x1, x1, x0], y=[cy, cy, cy, cy], z=[z0, z0, z1, z1],
-                i=[0, 0], j=[1, 2], k=[2, 3],
-                color="#10B981", opacity=0.22, name=f"Y 절단면 ({cy:.1f}mm)", showlegend=True, hoverinfo="skip",
-            ))
+            c = float(cut_planes["y"])
+            fig.add_trace(go.Mesh3d(x=[x0, x1, x1, x0], y=[c]*4, z=[z0, z0, z1, z1], i=[0, 0], j=[1, 2], k=[2, 3],
+                                    color="#10B981", opacity=0.22, name=f"Y 절단면 ({c:.1f}mm)", showlegend=True, hoverinfo="skip"))
         if cut_planes.get("z") is not None:
-            cz = float(cut_planes["z"])
-            fig.add_trace(go.Mesh3d(
-                x=[x0, x1, x1, x0], y=[y0, y0, y1, y1], z=[cz, cz, cz, cz],
-                i=[0, 0], j=[1, 2], k=[2, 3],
-                color="#3B82F6", opacity=0.22, name=f"Z 절단면 ({cz:.1f}mm)", showlegend=True, hoverinfo="skip",
-            ))
-
-    fig.update_layout(
-        scene=dict(aspectmode="data", camera=dict(projection=dict(type="orthographic"))),
-        height=height,
-        margin=dict(l=0, r=0, t=10, b=0),
-        uirevision="keep_formwork_preview",
-        legend=dict(orientation="h", yanchor="bottom", y=0.01, xanchor="left", x=0.01),
-    )
+            c = float(cut_planes["z"])
+            fig.add_trace(go.Mesh3d(x=[x0, x1, x1, x0], y=[y0, y0, y1, y1], z=[c]*4, i=[0, 0], j=[1, 2], k=[2, 3],
+                                    color="#3B82F6", opacity=0.22, name=f"Z 절단면 ({c:.1f}mm)", showlegend=True, hoverinfo="skip"))
+    fig.update_layout(scene=dict(aspectmode="data", camera=dict(projection=dict(type="orthographic"))),
+                      height=height, margin=dict(l=0, r=0, t=10, b=0), uirevision="keep_formwork_preview",
+                      legend=dict(orientation="h", yanchor="bottom", y=0.01, xanchor="left", x=0.01))
     return fig
 
 if "ui_banner" not in st.session_state:
@@ -3409,24 +3305,13 @@ if "last_uploaded_name" not in st.session_state:
     st.session_state.last_uploaded_name = None
 
 for _fw_k, _fw_v in {
-    "formwork_mesh_raw": None,
-    "formwork_stl_name": None,
-    "formwork_dx": 0.0,
-    "formwork_dy": 0.0,
-    "formwork_dz": 0.0,
-    "formwork_rz": 0.0,
-    "formwork_opacity": 0.65,
-    "formwork_show_model": False,
-    "fw_solid_fill": True,
-    "fw_shell_thickness_mm": 15.0,
-    "fw_split_enable_x": False,
-    "fw_split_enable_y": False,
-    "fw_split_enable_z": False,
-    "fw_split_val_x": None,
-    "fw_split_val_y": None,
-    "fw_split_val_z": None,
-    "fw_split_explode_mm": 15.0,
-    "fw_split_show_planes": True,
+    "formwork_mesh_raw": None, "formwork_stl_name": None,
+    "formwork_dx": 0.0, "formwork_dy": 0.0, "formwork_dz": 0.0, "formwork_rz": 0.0,
+    "formwork_opacity": 0.65, "formwork_show_model": False,
+    "fw_solid_fill": True, "fw_shell_thickness_mm": 15.0, "fw_corner_round_mm": 0.0,
+    "fw_split_enable_x": False, "fw_split_enable_y": False, "fw_split_enable_z": False,
+    "fw_split_val_x": None, "fw_split_val_y": None, "fw_split_val_z": None,
+    "fw_split_explode_mm": 15.0, "fw_split_show_planes": True,
 }.items():
     if _fw_k not in st.session_state:
         st.session_state[_fw_k] = _fw_v
@@ -4056,26 +3941,16 @@ with st.sidebar.expander("거푸집 STL 자동생성 · 저장 · 불러오기",
         _default_r = 15.0
     fw_nozzle_r = st.number_input("노즐 반지름(안쪽 오프셋, mm)", min_value=0.0, max_value=500.0, value=_default_r, step=0.5, key="ui_fw_nozzle_r")
     fw_extra_gap = st.number_input("추가 여유 간격(mm)", min_value=0.0, max_value=200.0, value=0.0, step=0.5, key="ui_fw_extra_gap")
+    fw_corner_r = st.number_input("거푸집 모서리 라운드 R(mm)", min_value=0.0, max_value=300.0, value=float(st.session_state.get("fw_corner_round_mm", 0.0)), step=1.0, key="ui_fw_corner_r", help="0이면 라운드 없음. 값이 클수록 XY 단면의 볼록/오목 모서리가 더 크게 둥글어집니다.")
+    st.session_state.fw_corner_round_mm = float(fw_corner_r)
     fw_solid_fill = st.checkbox("거푸집 내부 꽉 채우기 (솔리드)", value=bool(st.session_state.get("fw_solid_fill", True)), key="ui_fw_solid_fill")
     st.session_state.fw_solid_fill = bool(fw_solid_fill)
-    fw_shell_thk = st.number_input(
-        "속빈 거푸집 벽 두께(mm)",
-        min_value=1.0, max_value=200.0,
-        value=float(st.session_state.get("fw_shell_thickness_mm", 15.0)),
-        step=1.0,
-        disabled=bool(fw_solid_fill),
-        key="ui_fw_shell_thk",
-    )
+    fw_shell_thk = st.number_input("속빈 거푸집 벽 두께(mm)", min_value=1.0, max_value=200.0, value=float(st.session_state.get("fw_shell_thickness_mm", 15.0)), step=1.0, disabled=bool(fw_solid_fill), key="ui_fw_shell_thk")
     st.session_state.fw_shell_thickness_mm = float(fw_shell_thk)
     fw_bot_ext = st.number_input("바닥 연장 높이(mm)", min_value=0.0, max_value=500.0, value=0.0, step=5.0, key="ui_fw_bot_ext")
     fw_top_ext = st.number_input("상단 연장 높이(mm)", min_value=0.0, max_value=500.0, value=0.0, step=5.0, key="ui_fw_top_ext")
 
-    if st.button(
-        "내부 거푸집 STL 자동 생성",
-        use_container_width=True,
-        disabled=(st.session_state.get("paths_items") is None),
-        key="btn_gen_formwork",
-    ):
+    if st.button("내부 거푸집 STL 자동 생성", use_container_width=True, disabled=(st.session_state.get("paths_items") is None), key="btn_gen_formwork"):
         try:
             gen_fw = generate_inner_formwork_from_paths(
                 st.session_state.get("paths_items"),
@@ -4085,47 +3960,35 @@ with st.sidebar.expander("거푸집 STL 자동생성 · 저장 · 불러오기",
                 top_extra_mm=float(fw_top_ext),
                 solid_fill=bool(fw_solid_fill),
                 shell_thickness_mm=float(fw_shell_thk),
+                corner_round_mm=float(fw_corner_r),
             )
             st.session_state.formwork_mesh_raw = gen_fw
             st.session_state.formwork_stl_name = f"{st.session_state.get('base_name', 'output')}_inner_formwork.stl"
-            st.session_state.formwork_dx = 0.0
-            st.session_state.formwork_dy = 0.0
-            st.session_state.formwork_dz = 0.0
-            st.session_state.formwork_rz = 0.0
-            st.session_state.fw_split_val_x = None
-            st.session_state.fw_split_val_y = None
-            st.session_state.fw_split_val_z = None
+            for _k in ("formwork_dx", "formwork_dy", "formwork_dz", "formwork_rz"):
+                st.session_state[_k] = 0.0
+            for _k in ("fw_split_val_x", "fw_split_val_y", "fw_split_val_z"):
+                st.session_state[_k] = None
             st.session_state.main_view = "거푸집 대입"
             mode_txt = "내부 꽉 채움(솔리드)" if fw_solid_fill else f"속빈 쉘(벽 {float(fw_shell_thk):.1f}mm)"
-            st.success(f"내부 거푸집 생성 완료 ({mode_txt}, 안쪽 오프셋 {float(fw_nozzle_r) + float(fw_extra_gap):.1f}mm)!")
+            st.success(f"내부 거푸집 생성 완료 ({mode_txt}, 안쪽 오프셋 {float(fw_nozzle_r) + float(fw_extra_gap):.1f}mm, 모서리 R {float(fw_corner_r):.1f}mm)!")
         except Exception as e:
             st.error(f"거푸집 자동 생성 실패: {e}")
 
     if st.session_state.get("formwork_mesh_raw") is not None:
-        fw_bytes = trimesh.exchange.stl.export_stl(st.session_state.formwork_mesh_raw)
-        st.download_button(
-            label="거푸집 STL 저장",
-            data=fw_bytes,
-            file_name=st.session_state.get("formwork_stl_name") or "inner_formwork.stl",
-            mime="model/stl",
-            use_container_width=True,
-            key="btn_dl_formwork_raw",
-        )
+        st.download_button(label="거푸집 STL 저장", data=trimesh.exchange.stl.export_stl(st.session_state.formwork_mesh_raw),
+                           file_name=st.session_state.get("formwork_stl_name") or "inner_formwork.stl",
+                           mime="model/stl", use_container_width=True, key="btn_dl_formwork_raw")
 
     fw_up = st.file_uploader("거푸집 STL 불러오기", type=["stl"], key="formwork_stl_uploader")
     if fw_up is not None:
         if st.session_state.get("formwork_stl_name") != fw_up.name or st.session_state.get("formwork_mesh_raw") is None:
             try:
-                loaded_fw = load_floor_mesh_from_bytes(fw_up.getvalue())
-                st.session_state.formwork_mesh_raw = loaded_fw
+                st.session_state.formwork_mesh_raw = load_floor_mesh_from_bytes(fw_up.getvalue())
                 st.session_state.formwork_stl_name = fw_up.name
-                st.session_state.formwork_dx = 0.0
-                st.session_state.formwork_dy = 0.0
-                st.session_state.formwork_dz = 0.0
-                st.session_state.formwork_rz = 0.0
-                st.session_state.fw_split_val_x = None
-                st.session_state.fw_split_val_y = None
-                st.session_state.fw_split_val_z = None
+                for _k in ("formwork_dx", "formwork_dy", "formwork_dz", "formwork_rz"):
+                    st.session_state[_k] = 0.0
+                for _k in ("fw_split_val_x", "fw_split_val_y", "fw_split_val_z"):
+                    st.session_state[_k] = None
                 st.success(f"거푸집 STL 로드 완료: {fw_up.name}")
             except Exception as e:
                 st.error(f"거푸집 STL 로드 실패: {e}")
@@ -5236,22 +5099,14 @@ with center_col:
             ys = [v for v in buf_fw.get("solid", {}).get("y", []) if v is not None]
             zs = [v for v in buf_fw.get("solid", {}).get("z", []) if v is not None]
             if xs and ys and zs:
-                px_c = 0.5 * (min(xs) + max(xs))
-                py_c = 0.5 * (min(ys) + max(ys))
-                pz_min = min(zs)
                 fb = np.asarray(fw_raw.bounds, dtype=float)
-                fx_c = 0.5 * (fb[0, 0] + fb[1, 0])
-                fy_c = 0.5 * (fb[0, 1] + fb[1, 1])
-                fz_min = fb[0, 2]
-                st.session_state.formwork_dx = float(px_c - fx_c)
-                st.session_state.formwork_dy = float(py_c - fy_c)
-                st.session_state.formwork_dz = float(pz_min - fz_min)
+                st.session_state.formwork_dx = float(0.5 * (min(xs) + max(xs)) - 0.5 * (fb[0, 0] + fb[1, 0]))
+                st.session_state.formwork_dy = float(0.5 * (min(ys) + max(ys)) - 0.5 * (fb[0, 1] + fb[1, 1]))
+                st.session_state.formwork_dz = float(min(zs) - fb[0, 2])
                 st.rerun()
         if ba2.button("위치/회전 초기화", use_container_width=True, disabled=(fw_raw is None), key="btn_fw_reset"):
-            st.session_state.formwork_dx = 0.0
-            st.session_state.formwork_dy = 0.0
-            st.session_state.formwork_dz = 0.0
-            st.session_state.formwork_rz = 0.0
+            for _k in ("formwork_dx", "formwork_dy", "formwork_dz", "formwork_rz"):
+                st.session_state[_k] = 0.0
             st.rerun()
         st.session_state.formwork_show_model = ba3.checkbox("원본 모델 함께 표시", value=bool(st.session_state.formwork_show_model), key="pv_fw_show_model")
 
@@ -5260,23 +5115,11 @@ with center_col:
         cut_planes = {}
         if fw_raw is not None:
             fw_tr = _apply_rotation_about_centroid(fw_raw, rz_deg=float(st.session_state.formwork_rz))
-            fw_tr = _apply_translation_to_mesh(
-                fw_tr,
-                dx=float(st.session_state.formwork_dx),
-                dy=float(st.session_state.formwork_dy),
-                dz=float(st.session_state.formwork_dz),
-            )
-            fw_tr_bytes = trimesh.exchange.stl.export_stl(fw_tr)
-            ba4.download_button(
-                label="현재 위치 거푸집 STL 저장",
-                data=fw_tr_bytes,
-                file_name=f"{Path(st.session_state.get('formwork_stl_name') or 'inner_formwork.stl').stem}_placed.stl",
-                mime="model/stl",
-                use_container_width=True,
-                key="btn_dl_formwork_placed",
-            )
+            fw_tr = _apply_translation_to_mesh(fw_tr, dx=float(st.session_state.formwork_dx), dy=float(st.session_state.formwork_dy), dz=float(st.session_state.formwork_dz))
+            ba4.download_button(label="현재 위치 거푸집 STL 저장", data=trimesh.exchange.stl.export_stl(fw_tr),
+                                file_name=f"{Path(st.session_state.get('formwork_stl_name') or 'inner_formwork.stl').stem}_placed.stl",
+                                mime="model/stl", use_container_width=True, key="btn_dl_formwork_placed")
 
-            # ---- FDM 프린팅용 거푸집 분할 절단 UI ----
             fb_tr = np.asarray(fw_tr.bounds, dtype=float)
             fext = np.asarray(fw_tr.extents, dtype=float)
             with st.expander(f"거푸집 분할 절단 (FDM 베드용) — 현재 크기: X {fext[0]:.1f} × Y {fext[1]:.1f} × Z {fext[2]:.1f} mm", expanded=True):
@@ -5284,43 +5127,24 @@ with center_col:
                 en_x = sc1.checkbox("X축 절단", value=bool(st.session_state.fw_split_enable_x), key="ui_fw_en_x")
                 st.session_state.fw_split_enable_x = en_x
                 def_x = float(0.5 * (fb_tr[0, 0] + fb_tr[1, 0])) if st.session_state.fw_split_val_x is None else float(st.session_state.fw_split_val_x)
-                cut_x_val = sc1.number_input(
-                    f"X 절단 위치 ({fb_tr[0,0]:.1f}~{fb_tr[1,0]:.1f}mm)",
-                    value=def_x, step=5.0, format="%.1f", disabled=not en_x, key="ui_fw_cut_x",
-                )
+                cut_x_val = sc1.number_input(f"X 절단 위치 ({fb_tr[0,0]:.1f}~{fb_tr[1,0]:.1f}mm)", value=def_x, step=5.0, format="%.1f", disabled=not en_x, key="ui_fw_cut_x")
                 st.session_state.fw_split_val_x = float(cut_x_val)
 
                 en_y = sc2.checkbox("Y축 절단", value=bool(st.session_state.fw_split_enable_y), key="ui_fw_en_y")
                 st.session_state.fw_split_enable_y = en_y
                 def_y = float(0.5 * (fb_tr[0, 1] + fb_tr[1, 1])) if st.session_state.fw_split_val_y is None else float(st.session_state.fw_split_val_y)
-                cut_y_val = sc2.number_input(
-                    f"Y 절단 위치 ({fb_tr[0,1]:.1f}~{fb_tr[1,1]:.1f}mm)",
-                    value=def_y, step=5.0, format="%.1f", disabled=not en_y, key="ui_fw_cut_y",
-                )
+                cut_y_val = sc2.number_input(f"Y 절단 위치 ({fb_tr[0,1]:.1f}~{fb_tr[1,1]:.1f}mm)", value=def_y, step=5.0, format="%.1f", disabled=not en_y, key="ui_fw_cut_y")
                 st.session_state.fw_split_val_y = float(cut_y_val)
 
                 en_z = sc3.checkbox("Z축(높이) 절단", value=bool(st.session_state.fw_split_enable_z), key="ui_fw_en_z")
                 st.session_state.fw_split_enable_z = en_z
                 def_z = float(min(fb_tr[0, 2] + 200.0, 0.5 * (fb_tr[0, 2] + fb_tr[1, 2]))) if st.session_state.fw_split_val_z is None else float(st.session_state.fw_split_val_z)
-                cut_z_val = sc3.number_input(
-                    f"Z 절단 위치 ({fb_tr[0,2]:.1f}~{fb_tr[1,2]:.1f}mm)",
-                    value=def_z, step=5.0, format="%.1f", disabled=not en_z, key="ui_fw_cut_z",
-                )
+                cut_z_val = sc3.number_input(f"Z 절단 위치 ({fb_tr[0,2]:.1f}~{fb_tr[1,2]:.1f}mm)", value=def_z, step=5.0, format="%.1f", disabled=not en_z, key="ui_fw_cut_z")
                 st.session_state.fw_split_val_z = float(cut_z_val)
 
                 vc1, vc2 = st.columns([2.0, 1.0])
-                st.session_state.fw_split_explode_mm = vc1.slider(
-                    "단면 확인용 분리 간격 (미리보기 전용, mm)",
-                    0.0, 60.0, float(st.session_state.fw_split_explode_mm), 2.0,
-                    disabled=not (en_x or en_y or en_z),
-                    key="ui_fw_explode",
-                )
-                st.session_state.fw_split_show_planes = vc2.checkbox(
-                    "절단면 평면 표시",
-                    value=bool(st.session_state.fw_split_show_planes),
-                    disabled=not (en_x or en_y or en_z),
-                    key="ui_fw_show_planes",
-                )
+                st.session_state.fw_split_explode_mm = vc1.slider("단면 확인용 분리 간격 (미리보기 전용, mm)", 0.0, 60.0, float(st.session_state.fw_split_explode_mm), 2.0, disabled=not (en_x or en_y or en_z), key="ui_fw_explode")
+                st.session_state.fw_split_show_planes = vc2.checkbox("절단면 평면 표시", value=bool(st.session_state.fw_split_show_planes), disabled=not (en_x or en_y or en_z), key="ui_fw_show_planes")
 
                 if en_x or en_y or en_z:
                     cx = float(cut_x_val) if en_x else None
@@ -5337,41 +5161,27 @@ with center_col:
                             with _zipfile.ZipFile(zip_buf, "w", _zipfile.ZIP_DEFLATED) as zf:
                                 for idx_p, (lbl_p, pm_p) in enumerate(split_parts, 1):
                                     zf.writestr(f"{stem_fw}_part{idx_p}_{lbl_p}.stl", trimesh.exchange.stl.export_stl(pm_p))
-                            st.download_button(
-                                label=f"분할 STL 전체 다운로드 ({len(split_parts)}개, ZIP)",
-                                data=zip_buf.getvalue(),
-                                file_name=f"{stem_fw}_split_{len(split_parts)}parts.zip",
-                                mime="application/zip",
-                                use_container_width=True,
-                                key="btn_dl_fw_split_zip",
-                            )
+                            st.download_button(label=f"분할 STL 전체 다운로드 ({len(split_parts)}개, ZIP)", data=zip_buf.getvalue(),
+                                               file_name=f"{stem_fw}_split_{len(split_parts)}parts.zip", mime="application/zip",
+                                               use_container_width=True, key="btn_dl_fw_split_zip")
                             dl_cols = st.columns(min(len(split_parts), 4))
                             for idx_p, (lbl_p, pm_p) in enumerate(split_parts):
                                 pe = np.asarray(pm_p.extents, dtype=float)
                                 dl_cols[idx_p % len(dl_cols)].download_button(
                                     label=f"분할 {idx_p + 1} ({lbl_p}) | {pe[0]:.0f}×{pe[1]:.0f}×{pe[2]:.0f}mm",
                                     data=trimesh.exchange.stl.export_stl(pm_p),
-                                    file_name=f"{stem_fw}_part{idx_p + 1}_{lbl_p}.stl",
-                                    mime="model/stl",
-                                    use_container_width=True,
-                                    key=f"btn_dl_fw_part_{idx_p}_{lbl_p}",
-                                )
+                                    file_name=f"{stem_fw}_part{idx_p + 1}_{lbl_p}.stl", mime="model/stl",
+                                    use_container_width=True, key=f"btn_dl_fw_part_{idx_p}_{lbl_p}")
                     except Exception as e:
                         st.error(f"거푸집 분할 실패: {e}")
 
         if fw_tr is not None or len(buf_fw.get("solid", {}).get("x", [])) > 0:
             fig_fw = build_formwork_preview_fig(
-                buf_fw,
-                fw_tr,
-                opacity=float(st.session_state.formwork_opacity),
-                show_model=bool(st.session_state.formwork_show_model),
-                model_mesh=st.session_state.get("mesh"),
-                split_parts=split_parts,
-                explode_mm=float(st.session_state.fw_split_explode_mm) if split_parts else 0.0,
+                buf_fw, fw_tr, opacity=float(st.session_state.formwork_opacity),
+                show_model=bool(st.session_state.formwork_show_model), model_mesh=st.session_state.get("mesh"),
+                split_parts=split_parts, explode_mm=float(st.session_state.fw_split_explode_mm) if split_parts else 0.0,
                 cut_planes=cut_planes if cut_planes else None,
-                show_offsets=bool(st.session_state.get("apply_offsets_flag", False)),
-                height=740,
-            )
+                show_offsets=bool(st.session_state.get("apply_offsets_flag", False)), height=740)
             st.plotly_chart(fig_fw, use_container_width=True, key="formwork_preview_chart", config={"displayModeBar": False})
         else:
             st.info("사이드바의 '거푸집 STL 자동생성 · 저장 · 불러오기'에서 거푸집을 생성하거나 STL을 업로드해 주세요.")
