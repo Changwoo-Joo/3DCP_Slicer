@@ -2915,14 +2915,12 @@ def _densify_ring_2d(coords, max_seg_len: float) -> np.ndarray:
     return np.asarray(out, dtype=float)
 
 
-def _extrude_polygon_no_engine(poly: Polygon, height: float) -> trimesh.Trimesh:
-    """외부 triangulation 엔진(mapbox-earcut/triangle/manifold3d) 없이 Shapely만으로 2.5D 압출."""
+def _triangulate_polygon_2d(poly: Polygon):
+    """외부 엔진 없이 Shapely만으로 2D 폴리곤 삼각분할."""
     from shapely.ops import triangulate
 
-    h = float(height)
-    if poly.is_empty or poly.area <= 1e-9 or h <= 1e-9:
-        return trimesh.Trimesh()
-
+    if poly.is_empty or poly.area <= 1e-9:
+        return []
     tris_2d = []
     try:
         from shapely import constrained_delaunay_triangles
@@ -2948,139 +2946,183 @@ def _extrude_polygon_no_engine(poly: Polygon, height: float) -> trimesh.Trimesh:
             if t.geom_type == "Polygon" and not t.is_empty and t.area > 1e-9:
                 if poly.contains(t.centroid):
                     tris_2d.append(np.asarray(t.exterior.coords[:3], dtype=float))
+    return tris_2d
+
+
+def _resample_closed_ring_uniform(coords, n_samples: int = 128, ref_pt=None, want_ccw: bool = True) -> np.ndarray:
+    """폐곡선 링을 균일 간격 n_samples개 점으로 리샘플링하고 방향/시작점을 정렬."""
+    pts = np.asarray(coords, dtype=float)[:, :2]
+    if len(pts) < 3:
+        return np.zeros((0, 2), dtype=float)
+    if np.linalg.norm(pts[0] - pts[-1]) > 1e-9:
+        pts = np.vstack([pts, pts[0]])
+
+    area2 = float(np.sum(pts[:-1, 0] * pts[1:, 1] - pts[1:, 0] * pts[:-1, 1]))
+    is_ccw = area2 > 0.0
+    if is_ccw != want_ccw:
+        pts = pts[::-1]
+
+    seg_lens = np.linalg.norm(np.diff(pts, axis=0), axis=1)
+    total = float(np.sum(seg_lens))
+    if total <= 1e-9:
+        return np.zeros((0, 2), dtype=float)
+
+    cum = np.concatenate([[0.0], np.cumsum(seg_lens)])
+    targets = np.linspace(0.0, total, n_samples, endpoint=False)
+    out = np.zeros((n_samples, 2), dtype=float)
+    j = 0
+    for idx, t in enumerate(targets):
+        while j < len(seg_lens) - 1 and cum[j + 1] <= t:
+            j += 1
+        d = seg_lens[j]
+        alpha = (t - cum[j]) / d if d > 1e-12 else 0.0
+        out[idx] = pts[j] * (1.0 - alpha) + pts[j + 1] * alpha
+
+    if ref_pt is not None:
+        dists = np.linalg.norm(out - np.asarray(ref_pt, dtype=float)[:2], axis=1)
+        shift = int(np.argmin(dists))
+        if shift > 0:
+            out = np.roll(out, -shift, axis=0)
+    else:
+        # 시작점을 x 최소(동률이면 y 최소)로 고정
+        shift = int(np.lexsort((out[:, 1], out[:, 0]))[0])
+        if shift > 0:
+            out = np.roll(out, -shift, axis=0)
+    return out
+
+
+def generate_inner_formwork_from_paths(
+    paths_items,
+    inset_mm: float = 15.0,
+    n_samples: int = 128,
+    bottom_extra_mm: float = 0.0,
+    top_extra_mm: float = 0.0,
+) -> trimesh.Trimesh:
+    """슬라이싱된 3D TCP 경로의 각 레이어 형상을 따라 안쪽으로 inset_mm(노즐 반지름)만큼 들어간 3D 내부 거푸집 STL 생성."""
+    if not paths_items:
+        raise ValueError("먼저 슬라이싱을 실행해 TCP 경로를 생성해 주세요.")
+
+    # 레이어별 출력 폴리곤 수집
+    layer_polys = []
+    for item in paths_items:
+        if not item or len(item) < 3:
+            continue
+        poly_pts, _, is_travel = item[0], item[1], item[2]
+        if is_travel or poly_pts is None or len(poly_pts) < 4:
+            continue
+        arr = np.asarray(poly_pts, dtype=float)
+        if arr.ndim != 2 or arr.shape[1] < 3:
+            continue
+        z_val = float(np.mean(arr[:, 2]))
+        xy = arr[:, :2]
+        if np.linalg.norm(xy[0] - xy[-1]) > 1e-6:
+            xy = np.vstack([xy, xy[0]])
+        try:
+            p = Polygon(xy)
+            if not p.is_valid:
+                p = p.buffer(0)
+            if p.geom_type == "MultiPolygon":
+                p = max(p.geoms, key=lambda g: g.area)
+            if p.is_empty or p.area <= 1e-6:
+                continue
+        except Exception:
+            continue
+
+        # 같은 Z 레이어에 여러 루프가 있으면 가장 큰 외곽 루프 선택
+        if layer_polys and abs(layer_polys[-1][0] - z_val) < 1e-3:
+            if p.area > layer_polys[-1][1].area:
+                layer_polys[-1] = (z_val, p)
+        else:
+            layer_polys.append((z_val, p))
+
+    if len(layer_polys) < 2:
+        raise ValueError("3D 내부 거푸집을 생성하려면 최소 2개 이상의 닫힌 슬라이싱 레이어가 필요합니다.")
+
+    layer_polys.sort(key=lambda x: x[0])
+
+    # 각 레이어를 안쪽으로 inset_mm(노즐 반지름)만큼 오프셋
+    inset_layers = []
+    prev_start = None
+    d_in = max(float(inset_mm), 0.0)
+    for z_val, poly in layer_polys:
+        p_in = poly.buffer(-d_in, join_style=1) if d_in > 1e-6 else poly
+        if p_in.is_empty:
+            continue
+        if p_in.geom_type == "MultiPolygon":
+            valid = [g for g in p_in.geoms if not g.is_empty and g.area > 1e-6]
+            if not valid:
+                continue
+            p_in = max(valid, key=lambda g: g.area)
+        if p_in.geom_type != "Polygon" or p_in.area <= 1e-6:
+            continue
+        ring = _resample_closed_ring_uniform(p_in.exterior.coords, n_samples=n_samples, ref_pt=prev_start, want_ccw=True)
+        if len(ring) != n_samples:
+            continue
+        prev_start = ring[0].copy()
+        inset_layers.append((z_val, ring, p_in))
+
+    if len(inset_layers) < 2:
+        raise ValueError(f"노즐 반지름({d_in:.1f}mm)만큼 안쪽으로 오프셋한 결과 유효한 단면이 부족합니다. 간격을 줄여 주세요.")
+
+    # 바닥/상단 추가 연장 옵션 적용
+    if float(bottom_extra_mm) > 1e-6:
+        z0, r0, p0 = inset_layers[0]
+        inset_layers.insert(0, (z0 - float(bottom_extra_mm), r0.copy(), p0))
+    if float(top_extra_mm) > 1e-6:
+        zt, rt, pt = inset_layers[-1]
+        inset_layers.append((zt + float(top_extra_mm), rt.copy(), pt))
 
     verts = []
     faces = []
-    v_idx = 0
 
-    for tri in tris_2d:
+    # 1) 각 레이어 정점 배치
+    L = len(inset_layers)
+    for z_val, ring, _ in inset_layers:
+        for pt in ring:
+            verts.append([float(pt[0]), float(pt[1]), float(z_val)])
+
+    # 2) 인접 레이어 간 측면 로프트(Loft)
+    for li in range(L - 1):
+        base0 = li * n_samples
+        base1 = (li + 1) * n_samples
+        for i in range(n_samples):
+            inext = (i + 1) % n_samples
+            v00 = base0 + i
+            v01 = base0 + inext
+            v10 = base1 + i
+            v11 = base1 + inext
+            faces.append([v00, v01, v11])
+            faces.append([v00, v11, v10])
+
+    # 3) 바닥 캡(CW) & 상단 캡(CCW)
+    v_idx = len(verts)
+    z_bot, _, poly_bot = inset_layers[0]
+    for tri in _triangulate_polygon_2d(poly_bot):
         p0, p1, p2 = tri[0], tri[1], tri[2]
         cross = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0])
         if cross < 0:
             p1, p2 = p2, p1
-        verts.extend([[p0[0], p0[1], h], [p1[0], p1[1], h], [p2[0], p2[1], h]])
-        faces.append([v_idx, v_idx + 1, v_idx + 2])
-        v_idx += 3
-        verts.extend([[p0[0], p0[1], 0.0], [p2[0], p2[1], 0.0], [p1[0], p1[1], 0.0]])
+        verts.extend([[p0[0], p0[1], z_bot], [p2[0], p2[1], z_bot], [p1[0], p1[1], z_bot]])
         faces.append([v_idx, v_idx + 1, v_idx + 2])
         v_idx += 3
 
-    def _add_ring_walls(coords, want_ccw: bool):
-        nonlocal v_idx
-        pts = np.asarray(coords, dtype=float)
-        if len(pts) < 3:
-            return
-        if np.linalg.norm(pts[0] - pts[-1]) > 1e-9:
-            pts = np.vstack([pts, pts[0]])
-        area2 = float(np.sum(pts[:-1, 0] * pts[1:, 1] - pts[1:, 0] * pts[:-1, 1]))
-        is_ccw = area2 > 0.0
-        if is_ccw != want_ccw:
-            pts = pts[::-1]
-        for i in range(len(pts) - 1):
-            a, b = pts[i], pts[i + 1]
-            if np.linalg.norm(b - a) < 1e-9:
-                continue
-            verts.extend([
-                [a[0], a[1], 0.0],
-                [b[0], b[1], 0.0],
-                [b[0], b[1], h],
-                [a[0], a[1], h],
-            ])
-            faces.append([v_idx, v_idx + 1, v_idx + 2])
-            faces.append([v_idx, v_idx + 2, v_idx + 3])
-            v_idx += 4
+    z_top, _, poly_top = inset_layers[-1]
+    for tri in _triangulate_polygon_2d(poly_top):
+        p0, p1, p2 = tri[0], tri[1], tri[2]
+        cross = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0])
+        if cross < 0:
+            p1, p2 = p2, p1
+        verts.extend([[p0[0], p0[1], z_top], [p1[0], p1[1], z_top], [p2[0], p2[1], z_top]])
+        faces.append([v_idx, v_idx + 1, v_idx + 2])
+        v_idx += 3
 
-    _add_ring_walls(poly.exterior.coords, want_ccw=True)
-    for interior in poly.interiors:
-        _add_ring_walls(interior.coords, want_ccw=False)
-
-    if not faces:
-        return trimesh.Trimesh()
     return trimesh.Trimesh(vertices=np.asarray(verts, dtype=float), faces=np.asarray(faces, dtype=np.int64), process=True)
-
-
-def generate_formwork_stl_from_mesh(
-    mesh: trimesh.Trimesh,
-    gap_mm: float = 5.0,
-    wall_thickness_mm: float = 20.0,
-    height_extra_mm: float = 0.0,
-    include_bottom: bool = True,
-    bottom_thickness_mm: float = 10.0,
-) -> trimesh.Trimesh:
-    """현재 모델의 외곽 단면을 기준으로 2.5D 거푸집(외벽 + 선택적 바닥판) STL 메시를 자동 생성."""
-    from shapely.ops import unary_union
-    from shapely.geometry import MultiPoint
-
-    bounds = np.asarray(mesh.bounds, dtype=float)
-    zmin, zmax = float(bounds[0, 2]), float(bounds[1, 2])
-    height = max(zmax - zmin, 1.0)
-    wall_h = max(height + float(height_extra_mm), 1.0)
-
-    polys = []
-    try:
-        sec = mesh.section(
-            plane_origin=[0.0, 0.0, zmin + min(1.0, height * 0.5)],
-            plane_normal=[0.0, 0.0, 1.0],
-        )
-        if sec is not None:
-            slice_2D, to_3D = sec.to_2D()
-            segs_3d = []
-            for seg in slice_2D.discrete:
-                seg_arr = np.asarray(seg, dtype=float)
-                if len(seg_arr) < 2:
-                    continue
-                seg3d = (to_3D @ np.hstack([seg_arr, np.zeros((len(seg_arr), 1)), np.ones((len(seg_arr), 1))]).T).T[:, :3]
-                segs_3d.append(seg3d)
-            if segs_3d:
-                polys = _build_polygons_from_segments(segs_3d)
-    except Exception:
-        polys = []
-
-    if not polys:
-        hull = MultiPoint(mesh.vertices[:, :2]).convex_hull
-        if hull.geom_type == "Polygon" and not hull.is_empty:
-            polys = [hull]
-
-    if not polys:
-        raise ValueError("거푸집 생성을 위한 2D 외곽 폴리곤을 추출할 수 없습니다.")
-
-    base_poly = unary_union(polys)
-    inner_poly = base_poly.buffer(max(float(gap_mm), 0.0), join_style=2)
-    outer_poly = inner_poly.buffer(max(float(wall_thickness_mm), 1.0), join_style=2)
-    wall_poly = outer_poly.difference(inner_poly)
-
-    def _extrude_geom(geom, h):
-        meshes = []
-        geoms = [geom] if geom.geom_type == "Polygon" else list(getattr(geom, "geoms", []))
-        for g in geoms:
-            if g.geom_type == "Polygon" and not g.is_empty and g.area > 1e-6:
-                m = _extrude_polygon_no_engine(g, height=float(h))
-                if m is not None and len(m.faces) > 0:
-                    meshes.append(m)
-        return meshes
-
-    parts = []
-    wall_parts = _extrude_geom(wall_poly, wall_h)
-    for wp in wall_parts:
-        wp.apply_translation([0.0, 0.0, zmin])
-        parts.append(wp)
-
-    if include_bottom and float(bottom_thickness_mm) > 0.0:
-        bot_h = float(bottom_thickness_mm)
-        bot_parts = _extrude_geom(outer_poly, bot_h)
-        for bp in bot_parts:
-            bp.apply_translation([0.0, 0.0, zmin - bot_h])
-            parts.append(bp)
-
-    if not parts:
-        raise ValueError("거푸집 메시 압출에 실패했습니다.")
-    return trimesh.util.concatenate(parts)
 
 
 def build_formwork_preview_fig(
     buf: dict,
     fw_mesh: Optional[trimesh.Trimesh],
-    opacity: float = 0.45,
+    opacity: float = 0.55,
     show_model: bool = False,
     model_mesh: Optional[trimesh.Trimesh] = None,
     height: int = 820,
@@ -3090,7 +3132,7 @@ def build_formwork_preview_fig(
         fig.add_trace(go.Scatter3d(
             x=buf["solid"]["x"], y=buf["solid"]["y"], z=buf["solid"]["z"],
             mode="lines", line=dict(width=4, color=PATH_COLOR_DEFAULT),
-            name="슬라이싱 경로", showlegend=True,
+            name="슬라이싱 경로 (TCP)", showlegend=True,
         ))
     if buf and len(buf.get("dot", {}).get("x", [])) > 0:
         fig.add_trace(go.Scatter3d(
@@ -3113,7 +3155,7 @@ def build_formwork_preview_fig(
             i=ff[:, 0], j=ff[:, 1], k=ff[:, 2],
             color="#D97706", opacity=float(opacity), flatshading=True,
             lighting=dict(ambient=0.6, diffuse=0.85, roughness=0.85, specular=0.15),
-            name="거푸집 STL", showlegend=True,
+            name="내부 거푸집 STL", showlegend=True,
         ))
     fig.update_layout(
         scene=dict(aspectmode="data", camera=dict(projection=dict(type="orthographic"))),
@@ -3140,7 +3182,7 @@ for _fw_k, _fw_v in {
     "formwork_dy": 0.0,
     "formwork_dz": 0.0,
     "formwork_rz": 0.0,
-    "formwork_opacity": 0.45,
+    "formwork_opacity": 0.55,
     "formwork_show_model": False,
 }.items():
     if _fw_k not in st.session_state:
@@ -3763,33 +3805,39 @@ if slice_clicked and st.session_state.mesh is not None:
     else:
         st.session_state.ui_banner = f"슬라이싱 완료: 세그먼트 {max_seg:,}개"
 
-# ---- 사이드바: 거푸집 STL 자동생성 · 저장 · 불러오기 ----
+# ---- 사이드바: 내부 거푸집 STL 자동생성 · 저장 · 불러오기 ----
 with st.sidebar.expander("거푸집 STL 자동생성 · 저장 · 불러오기", expanded=False):
-    st.caption("현재 모델 외곽 기준으로 거푸집 STL을 자동 생성해 저장하거나, 저장된 거푸집 STL을 불러와 경로에 대입할 수 있습니다.")
-    fw_gap = st.number_input("모델 여유 간격(mm)", min_value=0.0, max_value=500.0, value=5.0, step=1.0, key="ui_fw_gap")
-    fw_wall = st.number_input("거푸집 벽 두께(mm)", min_value=1.0, max_value=500.0, value=20.0, step=1.0, key="ui_fw_wall")
-    fw_h_extra = st.number_input("추가 높이(mm)", min_value=-500.0, max_value=1000.0, value=0.0, step=5.0, key="ui_fw_h_extra")
-    fw_inc_bot = st.checkbox("바닥판 포함", value=True, key="ui_fw_inc_bot")
-    fw_bot_thk = st.number_input("바닥판 두께(mm)", min_value=1.0, max_value=200.0, value=10.0, step=1.0, disabled=not fw_inc_bot, key="ui_fw_bot_thk")
+    st.caption("슬라이싱된 3D TCP 경로 안쪽 형상을 따라 노즐 반지름만큼 들어간 3D 내부 거푸집 STL을 자동 생성합니다.")
+    _default_r = float(st.session_state.get("nozzle_diameter_mm", 0.0)) * 0.5
+    if _default_r <= 0.0:
+        _default_r = 15.0
+    fw_nozzle_r = st.number_input("노즐 반지름(안쪽 오프셋, mm)", min_value=0.0, max_value=500.0, value=_default_r, step=0.5, key="ui_fw_nozzle_r")
+    fw_extra_gap = st.number_input("추가 여유 간격(mm)", min_value=0.0, max_value=200.0, value=0.0, step=0.5, key="ui_fw_extra_gap")
+    fw_bot_ext = st.number_input("바닥 연장 높이(mm)", min_value=0.0, max_value=500.0, value=0.0, step=5.0, key="ui_fw_bot_ext")
+    fw_top_ext = st.number_input("상단 연장 높이(mm)", min_value=0.0, max_value=500.0, value=0.0, step=5.0, key="ui_fw_top_ext")
 
-    if st.button("거푸집 STL 자동 생성", use_container_width=True, disabled=(st.session_state.get("mesh") is None), key="btn_gen_formwork"):
+    if st.button(
+        "내부 거푸집 STL 자동 생성",
+        use_container_width=True,
+        disabled=(st.session_state.get("paths_items") is None),
+        key="btn_gen_formwork",
+    ):
         try:
-            gen_fw = generate_formwork_stl_from_mesh(
-                st.session_state.mesh,
-                gap_mm=float(fw_gap),
-                wall_thickness_mm=float(fw_wall),
-                height_extra_mm=float(fw_h_extra),
-                include_bottom=bool(fw_inc_bot),
-                bottom_thickness_mm=float(fw_bot_thk),
+            gen_fw = generate_inner_formwork_from_paths(
+                st.session_state.get("paths_items"),
+                inset_mm=float(fw_nozzle_r) + float(fw_extra_gap),
+                n_samples=128,
+                bottom_extra_mm=float(fw_bot_ext),
+                top_extra_mm=float(fw_top_ext),
             )
             st.session_state.formwork_mesh_raw = gen_fw
-            st.session_state.formwork_stl_name = f"{st.session_state.get('base_name', 'output')}_formwork.stl"
+            st.session_state.formwork_stl_name = f"{st.session_state.get('base_name', 'output')}_inner_formwork.stl"
             st.session_state.formwork_dx = 0.0
             st.session_state.formwork_dy = 0.0
             st.session_state.formwork_dz = 0.0
             st.session_state.formwork_rz = 0.0
             st.session_state.main_view = "거푸집 대입"
-            st.success("거푸집 STL 자동 생성 완료! '거푸집 대입' 탭에서 확인하세요.")
+            st.success(f"내부 거푸집 생성 완료 (안쪽 오프셋 {float(fw_nozzle_r) + float(fw_extra_gap):.1f}mm)!")
         except Exception as e:
             st.error(f"거푸집 자동 생성 실패: {e}")
 
@@ -3798,7 +3846,7 @@ with st.sidebar.expander("거푸집 STL 자동생성 · 저장 · 불러오기",
         st.download_button(
             label="거푸집 STL 저장",
             data=fw_bytes,
-            file_name=st.session_state.get("formwork_stl_name") or "formwork.stl",
+            file_name=st.session_state.get("formwork_stl_name") or "inner_formwork.stl",
             mime="model/stl",
             use_container_width=True,
             key="btn_dl_formwork_raw",
@@ -4957,7 +5005,7 @@ with center_col:
             ba4.download_button(
                 label="현재 위치 거푸집 STL 저장",
                 data=fw_tr_bytes,
-                file_name=f"{Path(st.session_state.get('formwork_stl_name') or 'formwork.stl').stem}_placed.stl",
+                file_name=f"{Path(st.session_state.get('formwork_stl_name') or 'inner_formwork.stl').stem}_placed.stl",
                 mime="model/stl",
                 use_container_width=True,
                 key="btn_dl_formwork_placed",
