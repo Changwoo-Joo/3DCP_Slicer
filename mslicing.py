@@ -2898,6 +2898,135 @@ def _sync_layer_inputs(max_layer_no: int):
     st.session_state["layer_view_start"] = s
     st.session_state["layer_view_end"] = e
 
+
+def generate_formwork_stl_from_mesh(
+    mesh: trimesh.Trimesh,
+    gap_mm: float = 5.0,
+    wall_thickness_mm: float = 20.0,
+    height_extra_mm: float = 0.0,
+    include_bottom: bool = True,
+    bottom_thickness_mm: float = 10.0,
+) -> trimesh.Trimesh:
+    """현재 모델의 외곽 단면을 기준으로 2.5D 거푸집(외벽 + 선택적 바닥판) STL 메시를 자동 생성."""
+    from shapely.ops import unary_union
+    from shapely.geometry import MultiPoint
+
+    bounds = np.asarray(mesh.bounds, dtype=float)
+    zmin, zmax = float(bounds[0, 2]), float(bounds[1, 2])
+    height = max(zmax - zmin, 1.0)
+    wall_h = max(height + float(height_extra_mm), 1.0)
+
+    polys = []
+    try:
+        sec = mesh.section(
+            plane_origin=[0.0, 0.0, zmin + min(1.0, height * 0.5)],
+            plane_normal=[0.0, 0.0, 1.0],
+        )
+        if sec is not None:
+            slice_2D, to_3D = sec.to_2D()
+            segs_3d = []
+            for seg in slice_2D.discrete:
+                seg_arr = np.asarray(seg, dtype=float)
+                if len(seg_arr) < 2:
+                    continue
+                seg3d = (to_3D @ np.hstack([seg_arr, np.zeros((len(seg_arr), 1)), np.ones((len(seg_arr), 1))]).T).T[:, :3]
+                segs_3d.append(seg3d)
+            if segs_3d:
+                polys = build_polygons_from_segments(segs_3d)
+    except Exception:
+        polys = []
+
+    if not polys:
+        hull = MultiPoint(mesh.vertices[:, :2]).convex_hull
+        if hull.geom_type == "Polygon" and not hull.is_empty:
+            polys = [hull]
+
+    if not polys:
+        raise ValueError("거푸집 생성을 위한 2D 외곽 폴리곤을 추출할 수 없습니다.")
+
+    base_poly = unary_union(polys)
+    inner_poly = base_poly.buffer(max(float(gap_mm), 0.0), join_style=2)
+    outer_poly = inner_poly.buffer(max(float(wall_thickness_mm), 1.0), join_style=2)
+    wall_poly = outer_poly.difference(inner_poly)
+
+    def _extrude_geom(geom, h):
+        meshes = []
+        geoms = [geom] if geom.geom_type == "Polygon" else list(getattr(geom, "geoms", []))
+        for g in geoms:
+            if g.geom_type == "Polygon" and not g.is_empty and g.area > 1e-6:
+                try:
+                    m = extrude_robust_dense(g, height=float(h))
+                except Exception:
+                    m = trimesh.creation.extrude_polygon(g, height=float(h))
+                if m is not None and len(m.faces) > 0:
+                    meshes.append(m)
+        return meshes
+
+    parts = []
+    wall_parts = _extrude_geom(wall_poly, wall_h)
+    for wp in wall_parts:
+        wp.apply_translation([0.0, 0.0, zmin])
+        parts.append(wp)
+
+    if include_bottom and float(bottom_thickness_mm) > 0.0:
+        bot_h = float(bottom_thickness_mm)
+        bot_parts = _extrude_geom(outer_poly, bot_h)
+        for bp in bot_parts:
+            bp.apply_translation([0.0, 0.0, zmin - bot_h])
+            parts.append(bp)
+
+    if not parts:
+        raise ValueError("거푸집 메시 압출에 실패했습니다.")
+    return trimesh.util.concatenate(parts)
+
+
+def build_formwork_preview_fig(
+    buf: dict,
+    fw_mesh: Optional[trimesh.Trimesh],
+    opacity: float = 0.45,
+    show_model: bool = False,
+    model_mesh: Optional[trimesh.Trimesh] = None,
+    height: int = 820,
+) -> go.Figure:
+    fig = go.Figure()
+    if buf and len(buf.get("solid", {}).get("x", [])) > 0:
+        fig.add_trace(go.Scatter3d(
+            x=buf["solid"]["x"], y=buf["solid"]["y"], z=buf["solid"]["z"],
+            mode="lines", line=dict(width=4, color=PATH_COLOR_DEFAULT),
+            name="슬라이싱 경로", showlegend=True,
+        ))
+    if buf and len(buf.get("dot", {}).get("x", [])) > 0:
+        fig.add_trace(go.Scatter3d(
+            x=buf["dot"]["x"], y=buf["dot"]["y"], z=buf["dot"]["z"],
+            mode="lines", line=dict(width=3, dash="dot", color="#FF0000"),
+            name="비출력 이동", showlegend=True,
+        ))
+    if show_model and model_mesh is not None and len(model_mesh.faces) > 0:
+        mv, mf = model_mesh.vertices, model_mesh.faces
+        fig.add_trace(go.Mesh3d(
+            x=mv[:, 0], y=mv[:, 1], z=mv[:, 2],
+            i=mf[:, 0], j=mf[:, 1], k=mf[:, 2],
+            color="#94A3B8", opacity=0.25, flatshading=True,
+            name="원본 모델", showlegend=True, hoverinfo="skip",
+        ))
+    if fw_mesh is not None and len(fw_mesh.faces) > 0:
+        fv, ff = fw_mesh.vertices, fw_mesh.faces
+        fig.add_trace(go.Mesh3d(
+            x=fv[:, 0], y=fv[:, 1], z=fv[:, 2],
+            i=ff[:, 0], j=ff[:, 1], k=ff[:, 2],
+            color="#D97706", opacity=float(opacity), flatshading=True,
+            lighting=dict(ambient=0.6, diffuse=0.85, roughness=0.85, specular=0.15),
+            name="거푸집 STL", showlegend=True,
+        ))
+    fig.update_layout(
+        scene=dict(aspectmode="data", camera=dict(projection=dict(type="orthographic"))),
+        height=height,
+        margin=dict(l=0, r=0, t=10, b=0),
+        uirevision="keep_formwork_preview",
+        legend=dict(orientation="h", yanchor="bottom", y=0.01, xanchor="left", x=0.01),
+    )
+    return fig
+
 if "ui_banner" not in st.session_state:
     st.session_state.ui_banner = None
 
@@ -2906,6 +3035,19 @@ if "main_view" not in st.session_state:
 
 if "last_uploaded_name" not in st.session_state:
     st.session_state.last_uploaded_name = None
+
+for _fw_k, _fw_v in {
+    "formwork_mesh_raw": None,
+    "formwork_stl_name": None,
+    "formwork_dx": 0.0,
+    "formwork_dy": 0.0,
+    "formwork_dz": 0.0,
+    "formwork_rz": 0.0,
+    "formwork_opacity": 0.45,
+    "formwork_show_model": False,
+}.items():
+    if _fw_k not in st.session_state:
+        st.session_state[_fw_k] = _fw_v
 
 if "ext_const_enable_a1" not in st.session_state:
     st.session_state.ext_const_enable_a1 = False
@@ -3523,6 +3665,62 @@ if slice_clicked and st.session_state.mesh is not None:
         st.session_state.ui_banner = "슬라이싱 결과가 없습니다. STL 단위, Z 간격, 트림/레이어 폭, 최소 점 간격을 확인하세요."
     else:
         st.session_state.ui_banner = f"슬라이싱 완료: 세그먼트 {max_seg:,}개"
+
+# ---- 사이드바: 거푸집 STL 자동생성 · 저장 · 불러오기 ----
+with st.sidebar.expander("거푸집 STL 자동생성 · 저장 · 불러오기", expanded=False):
+    st.caption("현재 모델 외곽 기준으로 거푸집 STL을 자동 생성해 저장하거나, 저장된 거푸집 STL을 불러와 경로에 대입할 수 있습니다.")
+    fw_gap = st.number_input("모델 여유 간격(mm)", min_value=0.0, max_value=500.0, value=5.0, step=1.0, key="ui_fw_gap")
+    fw_wall = st.number_input("거푸집 벽 두께(mm)", min_value=1.0, max_value=500.0, value=20.0, step=1.0, key="ui_fw_wall")
+    fw_h_extra = st.number_input("추가 높이(mm)", min_value=-500.0, max_value=1000.0, value=0.0, step=5.0, key="ui_fw_h_extra")
+    fw_inc_bot = st.checkbox("바닥판 포함", value=True, key="ui_fw_inc_bot")
+    fw_bot_thk = st.number_input("바닥판 두께(mm)", min_value=1.0, max_value=200.0, value=10.0, step=1.0, disabled=not fw_inc_bot, key="ui_fw_bot_thk")
+
+    if st.button("거푸집 STL 자동 생성", use_container_width=True, disabled=(st.session_state.get("mesh") is None), key="btn_gen_formwork"):
+        try:
+            gen_fw = generate_formwork_stl_from_mesh(
+                st.session_state.mesh,
+                gap_mm=float(fw_gap),
+                wall_thickness_mm=float(fw_wall),
+                height_extra_mm=float(fw_h_extra),
+                include_bottom=bool(fw_inc_bot),
+                bottom_thickness_mm=float(fw_bot_thk),
+            )
+            st.session_state.formwork_mesh_raw = gen_fw
+            st.session_state.formwork_stl_name = f"{st.session_state.get('base_name', 'output')}_formwork.stl"
+            st.session_state.formwork_dx = 0.0
+            st.session_state.formwork_dy = 0.0
+            st.session_state.formwork_dz = 0.0
+            st.session_state.formwork_rz = 0.0
+            st.session_state.main_view = "거푸집 대입"
+            st.success("거푸집 STL 자동 생성 완료! '거푸집 대입' 탭에서 확인하세요.")
+        except Exception as e:
+            st.error(f"거푸집 자동 생성 실패: {e}")
+
+    if st.session_state.get("formwork_mesh_raw") is not None:
+        fw_bytes = trimesh.exchange.stl.export_stl(st.session_state.formwork_mesh_raw)
+        st.download_button(
+            label="거푸집 STL 저장",
+            data=fw_bytes,
+            file_name=st.session_state.get("formwork_stl_name") or "formwork.stl",
+            mime="model/stl",
+            use_container_width=True,
+            key="btn_dl_formwork_raw",
+        )
+
+    fw_up = st.file_uploader("거푸집 STL 불러오기", type=["stl"], key="formwork_stl_uploader")
+    if fw_up is not None:
+        if st.session_state.get("formwork_stl_name") != fw_up.name or st.session_state.get("formwork_mesh_raw") is None:
+            try:
+                loaded_fw = load_floor_mesh_from_bytes(fw_up.getvalue())
+                st.session_state.formwork_mesh_raw = loaded_fw
+                st.session_state.formwork_stl_name = fw_up.name
+                st.session_state.formwork_dx = 0.0
+                st.session_state.formwork_dy = 0.0
+                st.session_state.formwork_dz = 0.0
+                st.session_state.formwork_rz = 0.0
+                st.success(f"거푸집 STL 로드 완료: {fw_up.name}")
+            except Exception as e:
+                st.error(f"거푸집 STL 로드 실패: {e}")
 
 # ---- 사이드바: 바닥면 STL 추종 (슬라이싱 이후 경로 Z 변형) ----
 with st.sidebar.expander("바닥면 STL 추종 (전체 추종)", expanded=False):
@@ -4554,7 +4752,7 @@ with center_col:
     </style>
     """, unsafe_allow_html=True)
     current_view = st.session_state.get("main_view", "슬라이싱 경로 (3D)")
-    sw1, sw2, sw3, _swsp = st.columns([1.3, 1.0, 1.0, 4.2], gap="small")
+    sw1, sw2, sw3, sw4, _swsp = st.columns([1.3, 1.0, 1.0, 1.15, 3.05], gap="small")
     with sw1:
         st.markdown('<div class="view-switch-item view-switch-item-wide">', unsafe_allow_html=True)
         if st.button("슬라이싱 경로 (3D)", key="view_btn_path", use_container_width=True):
@@ -4569,6 +4767,11 @@ with center_col:
         st.markdown('<div class="view-switch-item view-switch-item-normal">', unsafe_allow_html=True)
         if st.button("G-code 뷰어", key="view_btn_gcode", use_container_width=True):
             st.session_state.main_view = "G-code 뷰어"
+        st.markdown('</div>', unsafe_allow_html=True)
+    with sw4:
+        st.markdown('<div class="view-switch-item view-switch-item-normal">', unsafe_allow_html=True)
+        if st.button("거푸집 대입", key="view_btn_formwork", use_container_width=True):
+            st.session_state.main_view = "거푸집 대입"
         st.markdown('</div>', unsafe_allow_html=True)
 
     current_view = st.session_state.get("main_view", "슬라이싱 경로 (3D)")
@@ -4608,3 +4811,70 @@ with center_col:
             st.text_area("G-code", st.session_state.gcode_text, height=820)
         else:
             st.info("G-code 생성 후 표시됩니다.")
+    elif current_view == "거푸집 대입":
+        fw_raw = st.session_state.get("formwork_mesh_raw")
+        buf_fw = st.session_state.get("paths_anim_buf", {})
+
+        fc1, fc2, fc3, fc4, fc5 = st.columns(5)
+        st.session_state.formwork_dx = fc1.number_input("X 이동(mm)", value=float(st.session_state.formwork_dx), step=10.0, format="%.2f", key="pv_fw_dx")
+        st.session_state.formwork_dy = fc2.number_input("Y 이동(mm)", value=float(st.session_state.formwork_dy), step=10.0, format="%.2f", key="pv_fw_dy")
+        st.session_state.formwork_dz = fc3.number_input("Z 이동(mm)", value=float(st.session_state.formwork_dz), step=5.0, format="%.2f", key="pv_fw_dz")
+        st.session_state.formwork_rz = fc4.number_input("Z 회전(deg)", value=float(st.session_state.formwork_rz), step=1.0, format="%.2f", key="pv_fw_rz")
+        st.session_state.formwork_opacity = fc5.slider("투명도", 0.1, 1.0, float(st.session_state.formwork_opacity), 0.05, key="pv_fw_op")
+
+        ba1, ba2, ba3, ba4 = st.columns([1.2, 1.0, 1.2, 1.4])
+        if ba1.button("경로 중심에 자동 정렬", use_container_width=True, disabled=(fw_raw is None), key="btn_fw_snap_path"):
+            xs = [v for v in buf_fw.get("solid", {}).get("x", []) if v is not None]
+            ys = [v for v in buf_fw.get("solid", {}).get("y", []) if v is not None]
+            zs = [v for v in buf_fw.get("solid", {}).get("z", []) if v is not None]
+            if xs and ys and zs:
+                px_c = 0.5 * (min(xs) + max(xs))
+                py_c = 0.5 * (min(ys) + max(ys))
+                pz_min = min(zs)
+                fb = np.asarray(fw_raw.bounds, dtype=float)
+                fx_c = 0.5 * (fb[0, 0] + fb[1, 0])
+                fy_c = 0.5 * (fb[0, 1] + fb[1, 1])
+                fz_min = fb[0, 2]
+                st.session_state.formwork_dx = float(px_c - fx_c)
+                st.session_state.formwork_dy = float(py_c - fy_c)
+                st.session_state.formwork_dz = float(pz_min - fz_min)
+                st.rerun()
+        if ba2.button("위치/회전 초기화", use_container_width=True, disabled=(fw_raw is None), key="btn_fw_reset"):
+            st.session_state.formwork_dx = 0.0
+            st.session_state.formwork_dy = 0.0
+            st.session_state.formwork_dz = 0.0
+            st.session_state.formwork_rz = 0.0
+            st.rerun()
+        st.session_state.formwork_show_model = ba3.checkbox("원본 모델 함께 표시", value=bool(st.session_state.formwork_show_model), key="pv_fw_show_model")
+
+        fw_tr = None
+        if fw_raw is not None:
+            fw_tr = apply_rotation_about_centroid(fw_raw, rz_deg=float(st.session_state.formwork_rz))
+            fw_tr = apply_translation_to_mesh(
+                fw_tr,
+                dx=float(st.session_state.formwork_dx),
+                dy=float(st.session_state.formwork_dy),
+                dz=float(st.session_state.formwork_dz),
+            )
+            fw_tr_bytes = trimesh.exchange.stl.export_stl(fw_tr)
+            ba4.download_button(
+                label="현재 위치 거푸집 STL 저장",
+                data=fw_tr_bytes,
+                file_name=f"{Path(st.session_state.get('formwork_stl_name') or 'formwork.stl').stem}_placed.stl",
+                mime="model/stl",
+                use_container_width=True,
+                key="btn_dl_formwork_placed",
+            )
+
+        if fw_tr is not None or len(buf_fw.get("solid", {}).get("x", [])) > 0:
+            fig_fw = build_formwork_preview_fig(
+                buf_fw,
+                fw_tr,
+                opacity=float(st.session_state.formwork_opacity),
+                show_model=bool(st.session_state.formwork_show_model),
+                model_mesh=st.session_state.get("mesh"),
+                height=740,
+            )
+            st.plotly_chart(fig_fw, use_container_width=True, key="formwork_preview_chart", config={"displayModeBar": False})
+        else:
+            st.info("사이드바의 '거푸집 STL 자동생성 · 저장 · 불러오기'에서 거푸집을 생성하거나 STL을 업로드해 주세요.")
