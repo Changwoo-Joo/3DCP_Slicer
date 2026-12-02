@@ -3000,8 +3000,9 @@ def _round_polygon_corners(poly, r_mm: float):
         return poly
 
 
-def _cap_axis_cut_no_engine(mesh: trimesh.Trimesh, axis_idx: int, cut_val: float, outward_sign: float) -> Optional[trimesh.Trimesh]:
-    from shapely.geometry import LineString, MultiPoint
+def _cap_axis_cut_no_engine(mesh_closed: trimesh.Trimesh, axis_idx: int, cut_val: float, outward_sign: float) -> Optional[trimesh.Trimesh]:
+    """반드시 상/하면이 닫힌 기준 메시(mesh_closed)에서 절단 평면의 정확한 폐곡선을 추출해 삐져나옴 없이 단면 캡 생성."""
+    from shapely.geometry import LineString
     from shapely.ops import polygonize, unary_union
 
     origin = [0.0, 0.0, 0.0]
@@ -3009,21 +3010,19 @@ def _cap_axis_cut_no_engine(mesh: trimesh.Trimesh, axis_idx: int, cut_val: float
     normal = [0.0, 0.0, 0.0]
     normal[axis_idx] = 1.0
 
-    segs_3d = trimesh.intersections.mesh_plane(mesh, plane_normal=normal, plane_origin=origin)
+    segs_3d = trimesh.intersections.mesh_plane(mesh_closed, plane_normal=normal, plane_origin=origin)
     if segs_3d is None or len(segs_3d) == 0:
         return None
 
     other_axes = [i for i in range(3) if i != axis_idx]
     a0, a1 = other_axes[0], other_axes[1]
 
-    lines_2d, all_pts_2d = [], []
+    lines_2d = []
     for s in segs_3d:
         p0 = (round(float(s[0, a0]), 4), round(float(s[0, a1]), 4))
         p1 = (round(float(s[1, a0]), 4), round(float(s[1, a1]), 4))
         if p0 != p1:
             lines_2d.append(LineString([p0, p1]))
-            all_pts_2d.append(p0)
-            all_pts_2d.append(p1)
     if not lines_2d:
         return None
 
@@ -3037,10 +3036,6 @@ def _cap_axis_cut_no_engine(mesh: trimesh.Trimesh, axis_idx: int, cut_val: float
     except Exception:
         polys = []
 
-    if not polys and len(all_pts_2d) >= 3:
-        hull = MultiPoint(all_pts_2d).convex_hull
-        if hull.geom_type == "Polygon" and not hull.is_empty and hull.area > 1e-5:
-            polys = [hull]
     if not polys:
         return None
 
@@ -3102,6 +3097,27 @@ def _slice_solid_half(mesh: trimesh.Trimesh, axis_idx: int, cut_val: float, keep
     return part
 
 
+def _strip_z_caps(mesh: trimesh.Trimesh, remove_bottom: bool, remove_top: bool, tol: float = 0.25) -> trimesh.Trimesh:
+    """닫힌 솔리드 분할 완료 후, include_bottom/include_top이 False이면 최하단/최상단 수평면(Z 캡)만 정확히 제거."""
+    if mesh is None or len(mesh.faces) == 0 or (not remove_bottom and not remove_top):
+        return mesh
+    b = np.asarray(mesh.bounds, dtype=float)
+    zmin, zmax = float(b[0, 2]), float(b[1, 2])
+    verts = np.asarray(mesh.vertices, dtype=float)
+    faces = np.asarray(mesh.faces, dtype=np.int64)
+    fz = verts[faces, 2]
+    keep = np.ones(len(faces), dtype=bool)
+    if remove_bottom:
+        is_bot = np.all(np.abs(fz - zmin) <= tol, axis=1)
+        keep &= ~is_bot
+    if remove_top:
+        is_top = np.all(np.abs(fz - zmax) <= tol, axis=1)
+        keep &= ~is_top
+    if not np.any(keep):
+        return mesh
+    return trimesh.Trimesh(vertices=verts, faces=faces[keep], process=True)
+
+
 def split_formwork_mesh(
     mesh_solid,
     cut_x=None,
@@ -3112,7 +3128,7 @@ def split_formwork_mesh(
     include_bottom: bool = True,
     include_top: bool = True,
 ):
-    """솔리드/속빈 거푸집을 분할. include_top/include_bottom이 False이면 Z 분할 시에도 윗면/아랫면을 생성하지 않음."""
+    """항상 닫힌 솔리드 기준으로 정확히 분할/캡핑한 뒤(삐져나옴 0%), 마지막에 윗면/바닥면 제거 옵션을 적용."""
     thk = max(float(wall_thickness_mm), 0.0) if cavity_mesh is not None else 0.0
     parts = [("", mesh_solid.copy(), cavity_mesh.copy() if cavity_mesh is not None else None)]
 
@@ -3126,20 +3142,17 @@ def split_formwork_mesh(
                 next_parts.append((lbl, m_out, m_cav))
                 continue
 
-            # Z축 분할 시: 아랫조각(Z1)의 윗면은 include_top에 따르고, 윗조각(Z2)의 바닥면은 include_bottom에 따름
-            cap_l = bool(include_top) if axis_idx == 2 else True
-            cap_h = bool(include_bottom) if axis_idx == 2 else True
-            thk_l = thk if cap_l else 0.0
-            thk_h = thk if cap_h else 0.0
+            thk_l = thk if (axis_idx != 2 or include_top) else 0.0
+            thk_h = thk if (axis_idx != 2 or include_bottom) else 0.0
 
-            out_l = _slice_solid_half(m_out, axis_idx, float(cut_val), keep_positive=False, do_cap=cap_l)
-            cav_l = _slice_solid_half(m_cav, axis_idx, float(cut_val) - thk_l, keep_positive=False, do_cap=cap_l) if m_cav is not None else None
+            out_l = _slice_solid_half(m_out, axis_idx, float(cut_val), keep_positive=False, do_cap=True)
+            cav_l = _slice_solid_half(m_cav, axis_idx, float(cut_val) - thk_l, keep_positive=False, do_cap=True) if m_cav is not None else None
             if out_l is not None:
                 tag = f"{axis_name}1"
                 next_parts.append((f"{lbl}_{tag}" if lbl else tag, out_l, cav_l))
 
-            out_h = _slice_solid_half(m_out, axis_idx, float(cut_val), keep_positive=True, do_cap=cap_h)
-            cav_h = _slice_solid_half(m_cav, axis_idx, float(cut_val) + thk_h, keep_positive=True, do_cap=cap_h) if m_cav is not None else None
+            out_h = _slice_solid_half(m_out, axis_idx, float(cut_val), keep_positive=True, do_cap=True)
+            cav_h = _slice_solid_half(m_cav, axis_idx, float(cut_val) + thk_h, keep_positive=True, do_cap=True) if m_cav is not None else None
             if out_h is not None:
                 tag = f"{axis_name}2"
                 next_parts.append((f"{lbl}_{tag}" if lbl else tag, out_h, cav_h))
@@ -3147,17 +3160,19 @@ def split_formwork_mesh(
 
     final_parts = []
     for lbl, m_out, m_cav in parts:
+        m_out_clean = _strip_z_caps(m_out, remove_bottom=not include_bottom, remove_top=not include_top)
         if m_cav is not None and len(m_cav.faces) > 0:
-            c_inv = m_cav.copy()
+            m_cav_clean = _strip_z_caps(m_cav, remove_bottom=not include_bottom, remove_top=not include_top)
+            c_inv = m_cav_clean.copy()
             c_inv.invert()
-            combined = trimesh.util.concatenate([m_out, c_inv])
+            combined = trimesh.util.concatenate([m_out_clean, c_inv])
             try:
                 combined.merge_vertices()
             except Exception:
                 pass
             final_parts.append((lbl if lbl else "ALL", combined))
         else:
-            final_parts.append((lbl if lbl else "ALL", m_out))
+            final_parts.append((lbl if lbl else "ALL", m_out_clean))
     return final_parts
 
 
@@ -3287,9 +3302,12 @@ def generate_inner_formwork_from_paths(
         zt, rt, pt = inset_layers[-1]
         inset_layers.append((zt + float(top_extra_mm), rt.copy(), pt))
 
-    outer_mesh = _build_loft_mesh(inset_layers, n_samples, cap_bottom=bool(include_bottom), cap_top=bool(include_top))
+    # 분할 시 정확한 폐곡선 절단을 위해 항상 닫힌 기준 솔리드(outer_closed, cav_closed)를 보관
+    outer_closed = _build_loft_mesh(inset_layers, n_samples, cap_bottom=True, cap_top=True)
+    outer_vis = _build_loft_mesh(inset_layers, n_samples, cap_bottom=bool(include_bottom), cap_top=bool(include_top))
 
-    cavity_mesh = None
+    cav_closed = None
+    cav_vis = None
     if (not bool(solid_fill)) and float(shell_thickness_mm) > 0.5:
         thk = float(shell_thickness_mm)
         z_min_c = inset_layers[0][0] + (thk if include_bottom else 0.0)
@@ -3309,12 +3327,13 @@ def generate_inner_formwork_from_paths(
                 prev_in = r_cav[0].copy()
                 cav_layers.append((z_val, r_cav, p_cav))
             if len(cav_layers) >= 2:
-                cavity_mesh = _build_loft_mesh(cav_layers, n_samples, cap_bottom=bool(include_bottom), cap_top=bool(include_top))
+                cav_closed = _build_loft_mesh(cav_layers, n_samples, cap_bottom=True, cap_top=True)
+                cav_vis = _build_loft_mesh(cav_layers, n_samples, cap_bottom=bool(include_bottom), cap_top=bool(include_top))
 
-    if cavity_mesh is not None and len(cavity_mesh.faces) > 0:
-        c_inv = cavity_mesh.copy()
+    if cav_vis is not None and len(cav_vis.faces) > 0:
+        c_inv = cav_vis.copy()
         c_inv.invert()
-        parts_list = [outer_mesh, c_inv]
+        parts_list = [outer_vis, c_inv]
         if not include_bottom:
             rv, rf = [], []
             _add_cap_faces(rv, rf, inset_layers[0][2].difference(cav_layers[0][2]), inset_layers[0][0], is_bottom=True)
@@ -3331,9 +3350,9 @@ def generate_inner_formwork_from_paths(
         except Exception:
             pass
     else:
-        final_mesh = outer_mesh
+        final_mesh = outer_vis
 
-    return final_mesh, outer_mesh, cavity_mesh
+    return final_mesh, outer_closed, cav_closed
 
 
 def build_formwork_preview_fig(buf, fw_mesh, opacity=0.55, show_model=False, model_mesh=None,
