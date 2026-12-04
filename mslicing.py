@@ -2899,23 +2899,8 @@ def _sync_layer_inputs(max_layer_no: int):
     st.session_state["layer_view_end"] = e
 
 
-def _densify_ring_2d(coords, max_seg_len: float) -> np.ndarray:
-    pts = np.asarray(coords, dtype=float)
-    if len(pts) < 2:
-        return pts
-    out = [pts[0]]
-    for i in range(len(pts) - 1):
-        p0, p1 = pts[i], pts[i + 1]
-        d = float(np.linalg.norm(p1 - p0))
-        if d > max_seg_len and max_seg_len > 1e-6:
-            n = int(np.ceil(d / max_seg_len))
-            for k in range(1, n):
-                out.append(p0 + (p1 - p0) * (k / n))
-        out.append(p1)
-    return np.asarray(out, dtype=float)
-
-
 def _triangulate_polygon_2d(poly: Polygon):
+    """경계 정점을 추가/변경하지 않고 입력 폴리곤의 정확한 정점만으로 2D 삼각분할(측면 벽과 정점 100% 일치)."""
     from shapely.ops import triangulate
     if poly.is_empty or poly.area <= 1e-9:
         return []
@@ -2931,22 +2916,15 @@ def _triangulate_polygon_2d(poly: Polygon):
     except Exception:
         tris_2d = []
     if not tris_2d:
-        minx, miny, maxx, maxy = poly.bounds
-        span = max(maxx - minx, maxy - miny, 1.0)
-        step = max(span / 40.0, 2.0)
-        ext_pts = _densify_ring_2d(poly.exterior.coords, step)
-        int_rings = [_densify_ring_2d(r.coords, step) for r in poly.interiors]
-        poly_dense = Polygon(ext_pts, int_rings)
-        if not poly_dense.is_valid:
-            poly_dense = poly_dense.buffer(0)
-        for t in triangulate(poly_dense):
+        for t in triangulate(poly):
             if t.geom_type == "Polygon" and not t.is_empty and t.area > 1e-9:
                 if poly.contains(t.centroid):
                     tris_2d.append(np.asarray(t.exterior.coords[:3], dtype=float))
     return tris_2d
 
 
-def _resample_closed_ring_uniform(coords, n_samples: int = 128, ref_pt=None, want_ccw: bool = True) -> np.ndarray:
+def _resample_closed_ring_uniform(coords, n_samples: int = 256, ref_pt=None, want_ccw: bool = True) -> np.ndarray:
+    """폐곡선 링을 균일 리샘플링하되, X/Y 절단면과 곡면 프로파일이 만나는 급격한 코너(25도 이상) 정점을 정확히 보존(스냅)."""
     pts = np.asarray(coords, dtype=float)[:, :2]
     if len(pts) < 3:
         return np.zeros((0, 2), dtype=float)
@@ -2955,10 +2933,35 @@ def _resample_closed_ring_uniform(coords, n_samples: int = 128, ref_pt=None, wan
     area2 = float(np.sum(pts[:-1, 0] * pts[1:, 1] - pts[1:, 0] * pts[:-1, 1]))
     if (area2 > 0.0) != want_ccw:
         pts = pts[::-1]
+
+    # 중복 연속점 제거
+    clean = [pts[0]]
+    for p in pts[1:]:
+        if np.linalg.norm(p - clean[-1]) > 1e-7:
+            clean.append(p)
+    if len(clean) < 4:
+        return np.zeros((0, 2), dtype=float)
+    pts = np.asarray(clean, dtype=float)
+    if np.linalg.norm(pts[0] - pts[-1]) > 1e-7:
+        pts = np.vstack([pts, pts[0]])
+
     seg_lens = np.linalg.norm(np.diff(pts, axis=0), axis=1)
     total = float(np.sum(seg_lens))
     if total <= 1e-9:
         return np.zeros((0, 2), dtype=float)
+
+    # 급격한 코너(절단면-프로파일 접합 모서리 등) 검출
+    n_v = len(pts) - 1
+    corners = []
+    for k in range(n_v):
+        v_prev = pts[k] - pts[(k - 1) % n_v]
+        v_next = pts[(k + 1) % n_v] - pts[k]
+        l1, l2 = float(np.linalg.norm(v_prev)), float(np.linalg.norm(v_next))
+        if l1 > 1e-7 and l2 > 1e-7:
+            cos_a = float(np.clip(np.dot(v_prev, v_next) / (l1 * l2), -1.0, 1.0))
+            if cos_a < 0.906:  # 약 25도 이상 꺾이는 코너
+                corners.append(pts[k].copy())
+
     cum = np.concatenate([[0.0], np.cumsum(seg_lens)])
     targets = np.linspace(0.0, total, n_samples, endpoint=False)
     out = np.zeros((n_samples, 2), dtype=float)
@@ -2969,6 +2972,16 @@ def _resample_closed_ring_uniform(coords, n_samples: int = 128, ref_pt=None, wan
         d = seg_lens[j]
         alpha = (t - cum[j]) / d if d > 1e-12 else 0.0
         out[idx] = pts[j] * (1.0 - alpha) + pts[j + 1] * alpha
+
+    # 검출된 코너를 가장 가까운 리샘플링 정점에 정확히 스냅해 절단면-프로파일 모서리 왜곡/구멍 방지
+    used = set()
+    for c_pt in corners:
+        dists = np.linalg.norm(out - c_pt, axis=1)
+        idx_min = int(np.argmin(dists))
+        if idx_min not in used:
+            out[idx_min] = c_pt
+            used.add(idx_min)
+
     if ref_pt is not None:
         dists = np.linalg.norm(out - np.asarray(ref_pt, dtype=float)[:2], axis=1)
         shift = int(np.argmin(dists))
@@ -3023,15 +3036,24 @@ def _add_cap_faces(verts, faces, geom_all, z_cap: float, is_bottom: bool):
             v_idx += 3
 
 
+def _ring_to_valid_polygon(ring_xy: np.ndarray, hole_xy: Optional[np.ndarray] = None):
+    try:
+        p = Polygon(ring_xy, [hole_xy] if hole_xy is not None else None)
+        if not p.is_valid:
+            p = p.buffer(0)
+        return p
+    except Exception:
+        return None
+
+
 def _build_loft_mesh_from_polys(
     z_poly_list,
-    n_samples: int = 128,
+    n_samples: int = 256,
     solid_fill: bool = True,
     shell_thickness_mm: float = 15.0,
     include_bottom: bool = True,
     include_top: bool = True,
 ) -> Optional[trimesh.Trimesh]:
-    """(z, Polygon) 리스트로부터 일체형 솔리드 또는 속빈 쉘(벽 두께 완전 마감) 3D 메시 생성."""
     if not z_poly_list or len(z_poly_list) < 2:
         return None
 
@@ -3085,8 +3107,10 @@ def _build_loft_mesh_from_polys(
         if len(cav_layers) < 2:
             use_hollow = False
 
+    p_out_bot = _ring_to_valid_polygon(outer_layers[0][1])
+    p_out_top = _ring_to_valid_polygon(outer_layers[-1][1])
+
     if use_hollow:
-        # 내벽 로프트 (안쪽 법선)
         off = len(verts)
         Lc = len(cav_layers)
         for z_val, r_cav, _ in cav_layers:
@@ -3099,26 +3123,27 @@ def _build_loft_mesh_from_polys(
                 faces.append([b0 + i, b1 + inx, b0 + inx])
                 faces.append([b0 + i, b1 + i, b1 + inx])
 
-        # 바닥 마감: include_bottom=True이면 바닥 전체 닫고 내부 바닥도 닫음, False이면 벽 두께 링만 닫음
+        p_cav_bot = _ring_to_valid_polygon(cav_layers[0][1])
+        p_cav_top = _ring_to_valid_polygon(cav_layers[-1][1])
+
         if include_bottom:
-            _add_cap_faces(verts, faces, outer_layers[0][2], outer_layers[0][0], is_bottom=True)
-            _add_cap_faces(verts, faces, cav_layers[0][2], cav_layers[0][0], is_bottom=False)
+            _add_cap_faces(verts, faces, p_out_bot, outer_layers[0][0], is_bottom=True)
+            _add_cap_faces(verts, faces, p_cav_bot, cav_layers[0][0], is_bottom=False)
         else:
-            rim_bot = outer_layers[0][2].difference(cav_layers[0][2])
+            rim_bot = _ring_to_valid_polygon(outer_layers[0][1], hole_xy=cav_layers[0][1])
             _add_cap_faces(verts, faces, rim_bot, outer_layers[0][0], is_bottom=True)
 
-        # 윗면 마감: include_top=True이면 윗면 전체 닫고 내부 천장도 닫음, False이면 벽 두께 링만 닫음
         if include_top:
-            _add_cap_faces(verts, faces, outer_layers[-1][2], outer_layers[-1][0], is_bottom=False)
-            _add_cap_faces(verts, faces, cav_layers[-1][2], cav_layers[-1][0], is_bottom=True)
+            _add_cap_faces(verts, faces, p_out_top, outer_layers[-1][0], is_bottom=False)
+            _add_cap_faces(verts, faces, p_cav_top, cav_layers[-1][0], is_bottom=True)
         else:
-            rim_top = outer_layers[-1][2].difference(cav_layers[-1][2])
+            rim_top = _ring_to_valid_polygon(outer_layers[-1][1], hole_xy=cav_layers[-1][1])
             _add_cap_faces(verts, faces, rim_top, outer_layers[-1][0], is_bottom=False)
     else:
         if include_bottom:
-            _add_cap_faces(verts, faces, outer_layers[0][2], outer_layers[0][0], is_bottom=True)
+            _add_cap_faces(verts, faces, p_out_bot, outer_layers[0][0], is_bottom=True)
         if include_top:
-            _add_cap_faces(verts, faces, outer_layers[-1][2], outer_layers[-1][0], is_bottom=False)
+            _add_cap_faces(verts, faces, p_out_top, outer_layers[-1][0], is_bottom=False)
 
     if not faces:
         return None
@@ -3131,7 +3156,6 @@ def _build_loft_mesh_from_polys(
 
 
 def _transform_z_polys(z_poly_list, center_xy, rz_deg: float, dx: float, dy: float, dz: float):
-    """(z, Polygon) 리스트에 동일한 Z회전(중심 기준) 및 X/Y/Z 이동 적용."""
     from shapely.affinity import rotate, translate
     out = []
     cx, cy = float(center_xy[0]), float(center_xy[1])
@@ -3146,14 +3170,12 @@ def _transform_z_polys(z_poly_list, center_xy, rz_deg: float, dx: float, dy: flo
 
 
 def _split_z_polys_at_z(z_poly_list, cut_z: float):
-    """(z, Polygon) 리스트를 cut_z에서 하부/상부로 분할 (경계면 보간 포함)."""
     lo = [x for x in z_poly_list if x[0] < cut_z - 1e-6]
     hi = [x for x in z_poly_list if x[0] > cut_z + 1e-6]
     at = [x for x in z_poly_list if abs(x[0] - cut_z) <= 1e-6]
     if at:
         p_cut = at[0][1]
     elif lo and hi:
-        # 인접 두 레이어의 가장 가까운 단면 사용
         p_cut = lo[-1][1] if abs(cut_z - lo[-1][0]) <= abs(hi[0][0] - cut_z) else hi[0][1]
     else:
         return z_poly_list, []
@@ -3171,16 +3193,13 @@ def split_formwork_from_layers(
     shell_thickness_mm: float = 15.0,
     include_bottom: bool = True,
     include_top: bool = True,
-    n_samples: int = 128,
+    n_samples: int = 256,
 ):
-    """2D 레이어 폴리곤을 X/Y 반평면 박스 및 Z 높이로 직접 분할한 뒤, 각 조각을 일체형 3D 솔리드/속빈 쉘로 로프트."""
     from shapely.geometry import box as shapely_box
-
     if not z_poly_list or len(z_poly_list) < 2:
         return []
 
     BIG = 1e6
-    # 1) X, Y 반평면 클리핑
     xy_groups = [("", z_poly_list)]
     for axis_name, cut_val in [("X", cut_x), ("Y", cut_y)]:
         if cut_val is None:
@@ -3205,7 +3224,6 @@ def split_formwork_from_layers(
                     next_groups.append((f"{lbl}_{tag}" if lbl else tag, clipped))
         xy_groups = next_groups
 
-    # 2) Z 높이 분할
     z_groups = []
     for lbl, zp_list in xy_groups:
         if cut_z is not None:
@@ -3217,7 +3235,6 @@ def split_formwork_from_layers(
         else:
             z_groups.append((lbl if lbl else "ALL", zp_list))
 
-    # 3) 각 분할 조각을 일체형 3D 메시로 로프트 (가로/세로 절단면도 wall_thickness_mm로 일체형 마감!)
     final_parts = []
     for lbl, zp_list in z_groups:
         m = _build_loft_mesh_from_polys(
@@ -3236,7 +3253,7 @@ def split_formwork_from_layers(
 def generate_inner_formwork_from_paths(
     paths_items,
     inset_mm: float = 15.0,
-    n_samples: int = 128,
+    n_samples: int = 256,
     bottom_extra_mm: float = 0.0,
     top_extra_mm: float = 0.0,
     solid_fill: bool = True,
@@ -3245,7 +3262,6 @@ def generate_inner_formwork_from_paths(
     include_bottom: bool = True,
     include_top: bool = True,
 ):
-    """반환: (표시/저장용 최종 메시, 원본 (z, Polygon) 리스트)"""
     if not paths_items:
         raise ValueError("먼저 슬라이싱을 실행해 TCP 경로를 생성해 주세요.")
 
@@ -4044,7 +4060,7 @@ with st.sidebar.expander("거푸집 STL 자동생성 · 저장 · 불러오기",
             gen_fw, gen_z_polys = generate_inner_formwork_from_paths(
                 st.session_state.get("paths_items"),
                 inset_mm=float(fw_nozzle_r) + float(fw_extra_gap),
-                n_samples=128,
+                n_samples=256,
                 bottom_extra_mm=float(fw_bot_ext),
                 top_extra_mm=float(fw_top_ext),
                 solid_fill=bool(fw_solid_fill),
@@ -5263,7 +5279,7 @@ with center_col:
                                 shell_thickness_mm=float(st.session_state.get("fw_shell_thickness_mm", 15.0)),
                                 include_bottom=bool(st.session_state.get("fw_include_bottom", True)),
                                 include_top=bool(st.session_state.get("fw_include_top", True)),
-                                n_samples=128,
+                                n_samples=256,
                             )
                         else:
                             st.warning("외부에서 불러온 STL은 분할 시 '내부 거푸집 STL 자동 생성'으로 생성한 모델을 사용해 주세요.")
