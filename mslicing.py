@@ -1817,6 +1817,12 @@ def deform_items_by_floor(
             else:
                 t = np.zeros(len(p_out), dtype=float)
             p_out[:, 2] = p_out[:, 2] + (1.0 - t) * z_floor + t * z_floor_ref + float(z_offset_mm)
+        elif conform_mode == "bottom_flatten":
+            if z_span > 1e-6:
+                t = np.clip((p_out[:, 2] - z_min_orig) / z_span, 0.0, 1.0)
+            else:
+                t = np.zeros(len(p_out), dtype=float)
+            p_out[:, 2] = p_out[:, 2] + t * (z_floor - z_floor_ref) + float(z_offset_mm)
         else:
             p_out[:, 2] = p_out[:, 2] + z_floor + float(z_offset_mm)
         deformed.append((p_out, evals, is_travel))
@@ -4137,11 +4143,13 @@ with st.sidebar.expander("바닥면 STL 추종 (전체 추종)", expanded=False)
         "수직 추종 (기존)",
         "법선 방향 부채꼴 (기울기 추종)",
         "상단 평탄화 + 가변 속도",
+        "바닥면 평탄화 + 가변 속도 (윗면 추종)",
     ]
     _floor_mode_to_key = {
         "수직 추종 (기존)": "vertical",
         "법선 방향 부채꼴 (기울기 추종)": "normal_fan",
         "상단 평탄화 + 가변 속도": "top_flatten",
+        "바닥면 평탄화 + 가변 속도 (윗면 추종)": "bottom_flatten",
     }
     _key_to_floor_mode = {v: k for k, v in _floor_mode_to_key.items()}
     _cur_mode_label = _key_to_floor_mode.get(
@@ -4153,7 +4161,7 @@ with st.sidebar.expander("바닥면 STL 추종 (전체 추종)", expanded=False)
         options=_floor_mode_options,
         index=_floor_mode_options.index(_cur_mode_label),
         disabled=(st.session_state.get("floor_mesh_raw") is None or not bool(st.session_state.get("enable_floor_conform", True))),
-        help="수직 추종: 기존 Z축 이동 / 법선 방향 부채꼴: 바닥 기울기(법선) 방향 적층 / 상단 평탄화 + 가변 속도: 상단 수평 보정 및 RAPID 속도 비례 조절",
+        help="수직 추종: 기존 Z축 이동 / 법선 방향 부채꼴: 바닥 기울기(법선) 방향 적층 / 상단 평탄화 + 가변 속도: 상단 수평 보정 / 바닥면 평탄화 + 가변 속도: 바닥 수평 유지, 윗면 형상 추종 및 RAPID 속도 비례 조절",
         key="ui_floor_conform_mode",
     )
     st.session_state.floor_conform_mode = _floor_mode_to_key[_sel_mode_label]
@@ -4205,6 +4213,22 @@ with st.sidebar.expander("바닥면 STL 추종 (전체 추종)", expanded=False)
                 layer_height_mm=float(z_int),
                 return_meta=True,
             )
+            if _fmode == "bottom_flatten" and deformed_items:
+                try:
+                    _print_zs = [
+                        np.asarray(poly, dtype=float)[:, 2]
+                        for poly, _, is_tr in raw_items
+                        if poly is not None and len(poly) > 0 and not is_tr
+                    ]
+                    if _print_zs:
+                        _z_top_target = float(np.max(np.concatenate(_print_zs))) + float(st.session_state.get("floor_z_offset_mm", 0.0))
+                        _dz_vis = _z_top_target - float(f_meta.get("z_floor_ref", 0.0))
+                        _fm_vis = fm_use.copy()
+                        _fm_vis.apply_translation([0.0, 0.0, _dz_vis])
+                        st.session_state.floor_mesh = _fm_vis
+                        f_meta["z_floor_ref"] = float(f_meta.get("z_floor_ref", 0.0)) + _dz_vis
+                except Exception:
+                    pass
             st.session_state.paths_items = deformed_items
             st.session_state.floor_applied_flag = True
             st.session_state.floor_flatten_meta = f_meta
@@ -4628,12 +4652,15 @@ def convert_gcode_to_rapid(
         rx_arr = None
         ry_arr = None
 
-    if floor_conform_mode == "top_flatten" and floor_mesh is not None and len(nodes) > 0:
+    if floor_conform_mode in ("top_flatten", "bottom_flatten") and floor_mesh is not None and len(nodes) > 0:
         xy_nodes_spd = np.array([[nd["raw_x"], nd["raw_y"]] for nd in nodes], dtype=float)
         z_floor_nodes, _, _ = query_floor_surface(floor_mesh, xy_nodes_spd, default_z=float(flatten_z_floor_ref))
         denom_layers = max(int(flatten_layer_count) - 1, 1)
         h0 = max(float(flatten_layer_height_mm), 1e-3)
-        h_local = h0 - (z_floor_nodes - float(flatten_z_floor_ref)) / float(denom_layers)
+        if floor_conform_mode == "top_flatten":
+            h_local = h0 - (z_floor_nodes - float(flatten_z_floor_ref)) / float(denom_layers)
+        else:
+            h_local = h0 + (z_floor_nodes - float(flatten_z_floor_ref)) / float(denom_layers)
         h_local_safe = np.maximum(h_local, 1e-3)
         speed_arr = float(speed_mm_s) * (h0 / h_local_safe)
     else:
