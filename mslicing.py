@@ -1902,7 +1902,11 @@ def generate_gcode_from_deformed_items(
     return "\n".join(g)
 
 
-def compute_layer_normals_from_nodes(nodes: list, jump_thresh_mm: float = 100.0) -> np.ndarray:
+def compute_layer_normals_from_nodes(
+    nodes: list,
+    jump_thresh_mm: float = 60.0,
+    layer_height_mm: float = 15.0,
+) -> np.ndarray:
     n = len(nodes)
     normals = np.zeros((n, 3), dtype=float)
     normals[:, 2] = 1.0
@@ -1919,11 +1923,24 @@ def compute_layer_normals_from_nodes(nodes: list, jump_thresh_mm: float = 100.0)
     extr = np.array([bool(nd.get("extr", False)) for nd in nodes], dtype=bool)
     use_extr_mask = bool(np.any(extr))
     active = extr if use_extr_mask else np.ones(n, dtype=bool)
+    z_jump_thresh = max(4.0, 0.35 * float(layer_height_mm))
+
+    def _same_layer_step(a: np.ndarray, b: np.ndarray) -> bool:
+        dxy = float(np.linalg.norm(b[:2] - a[:2]))
+        dz = abs(float(b[2] - a[2]))
+        if dxy > jump_thresh_mm:
+            return False
+        if dz > z_jump_thresh:
+            return False
+        if dxy > 1e-6 and (dz / dxy) > 1.0:
+            return False
+        return True
+
     for i in range(n):
         if not active[i]:
             continue
-        has_prev = (i > 0) and active[i - 1] and (float(np.linalg.norm(pts[i, :2] - pts[i - 1, :2])) <= jump_thresh_mm)
-        has_next = (i < n - 1) and active[i + 1] and (float(np.linalg.norm(pts[i + 1, :2] - pts[i, :2])) <= jump_thresh_mm)
+        has_prev = (i > 0) and active[i - 1] and _same_layer_step(pts[i - 1], pts[i])
+        has_next = (i < n - 1) and active[i + 1] and _same_layer_step(pts[i], pts[i + 1])
         if has_prev and has_next:
             tvec = pts[i + 1] - pts[i - 1]
         elif has_next:
@@ -4676,7 +4693,10 @@ def convert_gcode_to_rapid(
         lines_out.append(s_line)
 
     if bool(enable_floor_tilt) and len(nodes) > 0:
-        node_normals = compute_layer_normals_from_nodes(nodes)
+        node_normals = compute_layer_normals_from_nodes(
+            nodes,
+            layer_height_mm=float(flatten_layer_height_mm),
+        )
         rx_arr, ry_arr = compute_nozzle_angles_from_normals(
             node_normals,
             base_rx=rx,
