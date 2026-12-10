@@ -4723,6 +4723,10 @@ def convert_gcode_to_rapid(
             h_local = h0 + (z_floor_nodes - float(flatten_z_floor_ref)) / float(denom_layers)
         h_local_safe = np.maximum(h_local, 1e-3)
         speed_arr = float(speed_mm_s) * (h0 / h_local_safe)
+        if floor_conform_mode == "bottom_flatten":
+            z_nodes_spd = np.array([float(nd.get("raw_z", nd.get("z", 0.0))) for nd in nodes], dtype=float)
+            z_first_layer = float(np.min(z_nodes_spd))
+            speed_arr[np.abs(z_nodes_spd - z_first_layer) <= 0.5] = float(speed_mm_s)
     else:
         speed_arr = None
 
