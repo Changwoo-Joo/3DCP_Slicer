@@ -1908,7 +1908,14 @@ def compute_layer_normals_from_nodes(nodes: list, jump_thresh_mm: float = 100.0)
     normals[:, 2] = 1.0
     if n < 2:
         return normals
-    pts = np.array([[float(nd["raw_x"]), float(nd["raw_y"]), float(nd["raw_z"])] for nd in nodes], dtype=float)
+    pts = np.array([
+        [
+            float(nd.get("raw_x", nd.get("x", 0.0))),
+            float(nd.get("raw_y", nd.get("y", 0.0))),
+            float(nd.get("raw_z", nd.get("z", 0.0))),
+        ]
+        for nd in nodes
+    ], dtype=float)
     extr = np.array([bool(nd.get("extr", False)) for nd in nodes], dtype=bool)
     for i in range(n):
         if not extr[i]:
