@@ -1715,6 +1715,24 @@ def _resample_poly_xy_for_floor(poly: np.ndarray, max_step_mm: float = 15.0) -> 
     return np.asarray(out, dtype=float)
 
 
+def _enforce_min_spacing_3d(poly: np.ndarray, min_spacing_mm: float = 0.0) -> np.ndarray:
+    pts = np.asarray(poly, dtype=float)
+    ms = float(min_spacing_mm)
+    if len(pts) <= 2 or ms <= 0.0:
+        return pts
+    out = [pts[0].copy()]
+    last = pts[0]
+    for i in range(1, len(pts) - 1):
+        if float(np.linalg.norm(pts[i] - last)) >= ms:
+            out.append(pts[i].copy())
+            last = pts[i]
+    if len(out) >= 2 and float(np.linalg.norm(pts[-1] - out[-1])) < ms:
+        out[-1] = pts[-1].copy()
+    else:
+        out.append(pts[-1].copy())
+    return np.asarray(out, dtype=float)
+
+
 def align_floor_mesh_xy_to_items(floor_mesh: trimesh.Trimesh, items) -> trimesh.Trimesh:
     if floor_mesh is None or not items:
         return floor_mesh
@@ -1738,6 +1756,7 @@ def deform_items_by_floor(
     conform_mode: str = "vertical",
     layer_height_mm: float = 15.0,
     return_meta: bool = False,
+    min_spacing_mm: float = 0.0,
 ):
     meta = {
         "mode": conform_mode,
@@ -1759,8 +1778,9 @@ def deform_items_by_floor(
             prepared.append((poly, evals, is_travel, None, None))
             continue
         p = np.asarray(poly, dtype=float).copy()
-        if (not is_travel) and resample_step_mm > 0.0:
-            p = _resample_poly_xy_for_floor(p, max_step_mm=float(resample_step_mm))
+        eff_step_mm = max(float(resample_step_mm), float(min_spacing_mm))
+        if (not is_travel) and eff_step_mm > 0.0:
+            p = _resample_poly_xy_for_floor(p, max_step_mm=eff_step_mm)
             if evals is not None:
                 new_e = [0.0]
                 tot = 0.0
@@ -1825,6 +1845,15 @@ def deform_items_by_floor(
             p_out[:, 2] = p_out[:, 2] + t * (z_floor - z_floor_ref) + float(z_offset_mm)
         else:
             p_out[:, 2] = p_out[:, 2] + z_floor + float(z_offset_mm)
+        if (not is_travel) and float(min_spacing_mm) > 0.0 and len(p_out) > 2:
+            p_out = _enforce_min_spacing_3d(p_out, min_spacing_mm=float(min_spacing_mm))
+            if evals is not None:
+                new_e = [0.0]
+                tot = 0.0
+                for a, b in zip(p_out[:-1], p_out[1:]):
+                    tot += float(np.linalg.norm(b - a)) * EXTRUSION_K
+                    new_e.append(tot)
+                evals = np.array(new_e, dtype=float)
         deformed.append((p_out, evals, is_travel))
 
     if return_meta:
@@ -4251,6 +4280,7 @@ with st.sidebar.expander("바닥면 STL 추종 (전체 추종)", expanded=False)
                 conform_mode=_fmode,
                 layer_height_mm=float(z_int),
                 return_meta=True,
+                min_spacing_mm=float(min_spacing),
             )
             if _fmode == "bottom_flatten" and deformed_items:
                 try:
@@ -4699,8 +4729,12 @@ def convert_gcode_to_rapid(
             h_local = h0 - (z_floor_nodes - float(flatten_z_floor_ref)) / float(denom_layers)
         else:
             h_local = h0 + (z_floor_nodes - float(flatten_z_floor_ref)) / float(denom_layers)
-        h_local_safe = np.maximum(h_local, 1e-3)
+        h_local_safe = np.maximum(h_local, h0 * 0.4)
         speed_arr = float(speed_mm_s) * (h0 / h_local_safe)
+        speed_arr = np.clip(speed_arr, float(speed_mm_s) * 0.3, float(speed_mm_s) * 2.5)
+        if len(speed_arr) >= 5:
+            _k = np.ones(5, dtype=float) / 5.0
+            speed_arr = np.convolve(np.pad(speed_arr, (2, 2), mode="edge"), _k, mode="valid")
     else:
         speed_arr = None
 
