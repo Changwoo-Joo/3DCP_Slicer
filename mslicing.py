@@ -1902,6 +1902,38 @@ def generate_gcode_from_deformed_items(
     return "\n".join(g)
 
 
+def compute_layer_normals_from_nodes(nodes: list, jump_thresh_mm: float = 100.0) -> np.ndarray:
+    n = len(nodes)
+    normals = np.zeros((n, 3), dtype=float)
+    normals[:, 2] = 1.0
+    if n < 2:
+        return normals
+    pts = np.array([[float(nd["raw_x"]), float(nd["raw_y"]), float(nd["raw_z"])] for nd in nodes], dtype=float)
+    extr = np.array([bool(nd.get("extr", False)) for nd in nodes], dtype=bool)
+    for i in range(n):
+        if not extr[i]:
+            continue
+        has_prev = (i > 0) and extr[i - 1] and (float(np.linalg.norm(pts[i, :2] - pts[i - 1, :2])) <= jump_thresh_mm)
+        has_next = (i < n - 1) and extr[i + 1] and (float(np.linalg.norm(pts[i + 1, :2] - pts[i, :2])) <= jump_thresh_mm)
+        if has_prev and has_next:
+            tvec = pts[i + 1] - pts[i - 1]
+        elif has_next:
+            tvec = pts[i + 1] - pts[i]
+        elif has_prev:
+            tvec = pts[i] - pts[i - 1]
+        else:
+            continue
+        dx, dy, dz = float(tvec[0]), float(tvec[1]), float(tvec[2])
+        l_xy = float(np.hypot(dx, dy))
+        if l_xy < 1e-6 or abs(dz) < 1e-6:
+            continue
+        l_3d = float(np.hypot(l_xy, dz))
+        normals[i, 0] = -(dx * dz) / (l_xy * l_3d)
+        normals[i, 1] = -(dy * dz) / (l_xy * l_3d)
+        normals[i, 2] = l_xy / l_3d
+    return normals
+
+
 def compute_nozzle_angles_from_normals(
     normals: np.ndarray,
     base_rx: float,
@@ -4634,9 +4666,8 @@ def convert_gcode_to_rapid(
         s_line = f"{_fmt_pos(sx)},{_fmt_pos(sy)},{_fmt_pos(sz)},{frx},{fry},{frz},{_fmt_ext(sa1, 4)},{_fmt_ext(sa2, 3)},{_fmt_ext(sa3_v, 3)},{_fmt_ext(sa4_v, 4)},000,{int(speed_mm_s):03d}"
         lines_out.append(s_line)
 
-    if bool(enable_floor_tilt) and floor_mesh is not None and len(nodes) > 0:
-        xy_nodes = np.array([[nd["raw_x"], nd["raw_y"]] for nd in nodes], dtype=float)
-        _, node_normals, _ = query_floor_surface(floor_mesh, xy_nodes, default_z=0.0)
+    if bool(enable_floor_tilt) and len(nodes) > 0:
+        node_normals = compute_layer_normals_from_nodes(nodes)
         rx_arr, ry_arr = compute_nozzle_angles_from_normals(
             node_normals,
             base_rx=rx,
