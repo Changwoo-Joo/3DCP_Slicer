@@ -3148,6 +3148,20 @@ def _build_loft_mesh_from_polys(
             faces.append([b0 + i, b0 + inx, b1 + inx])
             faces.append([b0 + i, b1 + inx, b1 + i])
 
+    def _interp_outer_poly_at_z(z_target: float):
+        for z_val, _, p_out in outer_layers:
+            if abs(z_val - z_target) <= 1e-6:
+                return p_out
+        for k in range(len(outer_layers) - 1):
+            za, ra, _ = outer_layers[k]
+            zb, rb, _ = outer_layers[k + 1]
+            if za - 1e-6 <= z_target <= zb + 1e-6:
+                dz = zb - za
+                alpha = float(np.clip((z_target - za) / dz, 0.0, 1.0)) if dz > 1e-9 else 0.0
+                r_interp = (1.0 - alpha) * ra + alpha * rb
+                return _largest_polygon(_ring_to_valid_polygon(r_interp))
+        return None
+
     use_hollow = (not bool(solid_fill)) and float(shell_thickness_mm) > 0.5
     cav_layers = []
     if use_hollow:
@@ -3156,10 +3170,19 @@ def _build_loft_mesh_from_polys(
         z_min_c = z0 + (thk if include_bottom else 0.0)
         z_max_c = zt - (thk if include_top else 0.0)
         if z_max_c > z_min_c + 0.5:
-            prev_in = None
+            cav_source = []
+            p_bot_c = _interp_outer_poly_at_z(z_min_c)
+            if p_bot_c is not None:
+                cav_source.append((z_min_c, p_bot_c))
             for z_val, _, p_out in outer_layers:
-                if z_val < z_min_c - 1e-6 or z_val > z_max_c + 1e-6:
-                    continue
+                if z_min_c + 1e-6 < z_val < z_max_c - 1e-6:
+                    cav_source.append((z_val, p_out))
+            p_top_c = _interp_outer_poly_at_z(z_max_c)
+            if p_top_c is not None:
+                cav_source.append((z_max_c, p_top_c))
+
+            prev_in = None
+            for z_val, p_out in cav_source:
                 p_cav = _largest_polygon(p_out.buffer(-thk, join_style=2))
                 if p_cav is None:
                     continue
