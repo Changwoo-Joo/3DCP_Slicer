@@ -4859,7 +4859,8 @@ def _build_split_modx_zip(lines_all, base_name: str, chunk_size: int = 50000):
                 f"CONST robtarget pPart{slot}{{{n}}}:=[\n"
             )
             pts_body = ",\n".join(pts_lines) + "\n];\n"
-            spd_decl = f"CONST num vPart{slot}{{{n}}}:=[\n" + ",\n".join(spd_lines) + "\n];\n"
+            spd_rows = [",".join(spd_lines[k:k+20]) for k in range(0, len(spd_lines), 20)]
+            spd_decl = f"CONST num vPart{slot}{{{n}}}:=[\n" + ",\n".join(spd_rows) + "\n];\n"
             accessors = (
                 f"    PROC rGetCount{slot}(INOUT num nOut)\n"
                 f"        nOut:=nPartCount{slot};\n"
