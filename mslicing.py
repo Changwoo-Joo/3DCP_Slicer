@@ -4817,6 +4817,7 @@ def _build_split_modx_zip(lines_all, base_name: str, chunk_size: int = 50000,
     ts = datetime.now().strftime("%Y-%m-%d %p %I:%M:%S")
     parsed_all = []
     min_r = 1e18
+    max_r = -1e18
     for ln in lines_all:
         parts = [p.strip() for p in ln.split(",")]
         vals = []
@@ -4841,7 +4842,12 @@ def _build_split_modx_zip(lines_all, base_name: str, chunk_size: int = 50000,
         c_rad = math.hypot(dx, dy)
         if c_rad < min_r:
             min_r = c_rad
+        if c_rad > max_r:
+            max_r = c_rad
         parsed_all.append((px, py, pz, rx, ry, rz, a1, a2, a4, spd, dx, dy, c_rad))
+
+    r_span = max_r - min_r
+    eff_a3_ratio = min(a3_share_ratio, a3_max / r_span) if r_span > 1e-6 else 0.0
 
     total_parts = max(1, (len(parsed_all) + chunk_size - 1) // chunk_size)
     buf = io.BytesIO()
@@ -4859,7 +4865,7 @@ def _build_split_modx_zip(lines_all, base_name: str, chunk_size: int = 50000,
                         c_rz = math.degrees(math.atan2(dy, dx) + math.asin(sin_arg)) + a3_rz_off
                     else:
                         c_rz = math.degrees(math.atan2(dy, dx)) + a3_rz_off
-                    applied_a3 = max(a3_min, min(a3_max, (c_rad - min_r) * a3_share_ratio))
+                    applied_a3 = max(a3_min, min(a3_max, (c_rad - min_r) * eff_a3_ratio))
                     rad_rz = math.radians(c_rz)
                     comp_x = px - applied_a3 * math.cos(rad_rz)
                     comp_y = py - applied_a3 * math.sin(rad_rz)
