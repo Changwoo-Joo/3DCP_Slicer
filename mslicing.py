@@ -4833,10 +4833,12 @@ def _build_split_modx_zip(lines_all, base_name: str, chunk_size: int = 50000):
                 rx, ry, rz = vals[3], vals[4], vals[5]
                 a1, a2 = vals[6], vals[7]
                 if len(parts) <= 10:
+                    a3 = 0.0
                     a4 = 0.0
                     spd = vals[9] if vals[9] > 0 else 200.0
                 else:
-                    a4 = vals[8]
+                    a3 = vals[8]
+                    a4 = vals[9]
                     spd = vals[11] if vals[11] > 0 else 200.0
                 hrx = math.radians(rx * 0.5)
                 hry = math.radians(ry * 0.5)
