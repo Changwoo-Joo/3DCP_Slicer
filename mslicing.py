@@ -4556,6 +4556,7 @@ def convert_gcode_to_rapid(
     flatten_z_floor_ref: float = 0.0,
     flatten_layer_count: int = 1,
     flatten_layer_height_mm: float = 15.0,
+    unlimited_csv: bool = False,
 ) -> str:
     slice_max_lines = (MAX_LINES - 2) if use_custom_endpoints else MAX_LINES
     key = "0" if abs(rz - 0.0) < 1e-6 else ("90" if abs(rz - 90.0) < 1e-6 else ("-90" if abs(rz + 90.0) < 1e-6 else None))
@@ -4641,7 +4642,7 @@ def convert_gcode_to_rapid(
         a1_list.append(0.0); a2_list.append(0.0); a3_list.append(float(cur_a3)); a4_list.append(float(a4_abs))
         is_extruding_list.append(bool(is_extruding))
 
-        if len(xs_out) >= slice_max_lines: break
+        if (not unlimited_csv) and (len(xs_out) >= slice_max_lines): break
         prev_x, prev_y, prev_z = cx, cy, cz
 
     if len(xs_out) == 0:
@@ -4777,6 +4778,19 @@ def convert_gcode_to_rapid(
         ea3_v, ea4_v = (ea4, ea3) if swap_a3_a4 else (ea3, ea4)
         e_line = f"{_fmt_pos(ex)},{_fmt_pos(ey)},{_fmt_pos(ez)},{frx},{fry},{frz},{_fmt_ext(ea1, 4)},{_fmt_ext(ea2, 3)},{_fmt_ext(ea3_v, 3)},{_fmt_ext(ea4_v, 4)},000,{int(speed_mm_s):03d}"
         lines_out.append(e_line)
+
+    if unlimited_csv:
+        csv10_rows = []
+        for _ln in lines_out:
+            _p = [x.strip() for x in _ln.split(",")]
+            if len(_p) >= 12:
+                try:
+                    _zt = float(_p[2]) + float(_p[8])
+                    _zs = f"{_zt:.2f}"
+                except Exception:
+                    _zs = _p[2]
+                csv10_rows.append(",".join([_p[0], _p[1], _zs, _p[3], _p[4], _p[5], _p[6], _p[7], _p[10], _p[11]]))
+        return "\r\n".join(csv10_rows) + ("\r\n" if csv10_rows else "")
 
     while len(lines_out) < MAX_LINES: lines_out.append(PAD_LINE)
 
@@ -4992,8 +5006,8 @@ if KEY_OK and st.session_state.show_rapid_panel:
                 xyz_count = _extract_xyz_lines_count(gtxt)
                 over = (xyz_count > max_slice_limit)
         if gtxt is not None and over:
-            st.sidebar.error(f"G-code가 {max_slice_limit:,}줄을 초과하여 Rapid 파일 변환할 수 없습니다.")
-        elif save_rapid_clicked and gtxt is not None:
+            st.sidebar.info(f"G-code가 {max_slice_limit:,}줄을 초과합니다. (.modx 불가, 무제한 .csv 저장 가능)")
+        if save_rapid_clicked and gtxt is not None:
             try:
                 st_pt_dict = {
                     "x": float(st.session_state.get("rapid_start_x", 0.0)),
@@ -5013,7 +5027,7 @@ if KEY_OK and st.session_state.show_rapid_panel:
                     "a3": float(st.session_state.get("rapid_end_a3", 0.0)),
                     "a4": float(st.session_state.get("rapid_end_a4", 0.0)),
                 }
-                st.session_state.rapid_text = convert_gcode_to_rapid(
+                st.session_state.rapid_csv_text = convert_gcode_to_rapid(
                     gtxt, rx=st.session_state.rapid_rx, ry=st.session_state.rapid_ry, rz=st.session_state.rapid_rz,
                     preset=st.session_state.mapping_preset, swap_a3_a4=False,
                     enable_a1_const=bool(st.session_state.ext_const_enable_a1), enable_a2_const=bool(st.session_state.ext_const_enable_a2),
@@ -5046,15 +5060,58 @@ if KEY_OK and st.session_state.show_rapid_panel:
                     flatten_z_floor_ref=float((st.session_state.get("floor_flatten_meta") or {}).get("z_floor_ref", 0.0)),
                     flatten_layer_count=int((st.session_state.get("floor_flatten_meta") or {}).get("n_layers", 1)),
                     flatten_layer_height_mm=float((st.session_state.get("floor_flatten_meta") or {}).get("layer_height_mm", z_int)),
+                                    unlimited_csv=True,
                 )
-                st.sidebar.success(f"Rapid(*.MODX) 변환 완료 (Rz={st.session_state.rapid_rz:.2f}°)")
+                if not over:
+                    st.session_state.rapid_text = convert_gcode_to_rapid(
+                    gtxt, rx=st.session_state.rapid_rx, ry=st.session_state.rapid_ry, rz=st.session_state.rapid_rz,
+                    preset=st.session_state.mapping_preset, swap_a3_a4=False,
+                    enable_a1_const=bool(st.session_state.ext_const_enable_a1), enable_a2_const=bool(st.session_state.ext_const_enable_a2),
+                    enable_a3=bool(st.session_state.get("ext_use_a3", False)), enable_a4=bool(st.session_state.get("ext_use_a4", False)),
+                    x_min=float(st.session_state.ext_const_xmin), x_max=float(st.session_state.ext_const_xmax),
+                    a1_at_xmin=float(st.session_state.ext_const_a1_at_xmin), a1_at_xmax=float(st.session_state.ext_const_a1_at_xmax),
+                    y_min=float(st.session_state.ext_const_ymin), y_max=float(st.session_state.ext_const_ymax),
+                    a2_at_ymin=float(st.session_state.ext_const_a2_at_ymin), a2_at_ymax=float(st.session_state.ext_const_a2_at_ymax),
+                    speed_mm_s=float(feed_mm_s), boundary_eps_mm=float(st.session_state.ext_const_eps_mm),
+                    apply_print_only=bool(st.session_state.ext_const_apply_print_only), travel_interp=bool(st.session_state.ext_const_travel_interp),
+                    singularity_avoid=bool(st.session_state.get("singularity_avoid_enable", False)),
+                    singularity_z_trigger=float(st.session_state.get("singularity_z_trigger", 0.0)),
+                    singularity_lift_z=float(st.session_state.get("singularity_lift_z", 300.0)),
+                    use_custom_endpoints=use_endpoints,
+                    start_pt=st_pt_dict,
+                    end_pt=ed_pt_dict,
+                    auto_ext=bool(st.session_state.get("rapid_endpoints_auto_ext", True)),
+                    floor_mesh=st.session_state.get("floor_mesh"),
+                    enable_floor_tilt=bool(st.session_state.get("rapid_floor_tilt_enable", False)),
+                    floor_tilt_gain=float(st.session_state.get("rapid_floor_tilt_gain", 1.0)),
+                    floor_max_tilt_deg=float(st.session_state.get("rapid_floor_max_tilt", 15.0)),
+                    floor_invert_rx=bool(st.session_state.get("rapid_floor_inv_rx", False)),
+                    floor_invert_ry=bool(st.session_state.get("rapid_floor_inv_ry", False)),
+                    floor_smooth_window=int(st.session_state.get("rapid_floor_smooth", 3)),
+                    floor_conform_mode=(
+                        str(st.session_state.get("floor_conform_mode", "vertical"))
+                        if (bool(st.session_state.get("enable_floor_conform", False)) and bool(st.session_state.get("floor_applied_flag", False)))
+                        else "vertical"
+                    ),
+                    flatten_z_floor_ref=float((st.session_state.get("floor_flatten_meta") or {}).get("z_floor_ref", 0.0)),
+                    flatten_layer_count=int((st.session_state.get("floor_flatten_meta") or {}).get("n_layers", 1)),
+                    flatten_layer_height_mm=float((st.session_state.get("floor_flatten_meta") or {}).get("layer_height_mm", z_int)),
+                                    unlimited_csv=False,
+                )
+                    st.sidebar.success(f"Rapid(*.MODX / *.CSV) 변환 완료 (Rz={st.session_state.rapid_rz:.2f}°)")
+                else:
+                    st.session_state.rapid_text = None
+                    st.sidebar.success(f"무제한 Rapid(*.CSV / 10컬럼) 변환 완료 (Rz={st.session_state.rapid_rz:.2f}°)")
             except ValueError as e:
                 st.session_state.rapid_text = None
                 st.sidebar.warning(str(e), icon="⚠️")
 
-            if st.session_state.get("rapid_text"):
+            if st.session_state.get("rapid_text") or st.session_state.get("rapid_csv_text"):
                 base = st.session_state.get("base_name", "output")
-                st.sidebar.download_button("Rapid 저장 (.modx)", st.session_state.rapid_text, file_name=f"{base}.modx", mime="text/plain", use_container_width=True)
+                if st.session_state.get("rapid_text"):
+                    st.sidebar.download_button("Rapid 저장 (.modx)", st.session_state.rapid_text, file_name=f"{base}.modx", mime="text/plain", use_container_width=True)
+                if st.session_state.get("rapid_csv_text"):
+                    st.sidebar.download_button("Rapid 저장 (.csv / 10컬럼 무제한)", st.session_state.rapid_csv_text, file_name=f"{base}.csv", mime="text/csv", use_container_width=True)
 
 # =========================
 # Layout (Center + Right)
