@@ -4806,8 +4806,8 @@ def convert_gcode_to_rapid(
     return header + open_decl + body + "];\nENDMODULE\n"
 
 
-def _build_split_modx_zip(lines_all, base_name: str, chunk_size: int = 20000):
-    import io, zipfile
+def _build_split_modx_zip(lines_all, base_name: str, chunk_size: int = 50000):
+    import io, math, zipfile
     from datetime import datetime
     ts = datetime.now().strftime("%Y-%m-%d %p %I:%M:%S")
     total_parts = max(1, (len(lines_all) + chunk_size - 1) // chunk_size)
@@ -4817,21 +4817,59 @@ def _build_split_modx_zip(lines_all, base_name: str, chunk_size: int = 20000):
             chunk = lines_all[p_idx * chunk_size : (p_idx + 1) * chunk_size]
             n = len(chunk)
             slot = "A" if (p_idx % 2 == 0) else "B"
+            pts_lines = []
+            spd_lines = []
+            for ln in chunk:
+                parts = [p.strip() for p in ln.split(",")]
+                vals = []
+                for p in parts:
+                    try:
+                        vals.append(float(p))
+                    except Exception:
+                        vals.append(0.0)
+                while len(vals) < 12:
+                    vals.append(0.0)
+                px, py, pz = vals[0], vals[1], vals[2]
+                rx, ry, rz = vals[3], vals[4], vals[5]
+                a1, a2 = vals[6], vals[7]
+                if len(parts) <= 10:
+                    a4 = 0.0
+                    spd = vals[9] if vals[9] > 0 else 200.0
+                else:
+                    a4 = vals[8]
+                    spd = vals[11] if vals[11] > 0 else 200.0
+                hrx = math.radians(rx * 0.5)
+                hry = math.radians(ry * 0.5)
+                hrz = math.radians(rz * 0.5)
+                cx, sx = math.cos(hrx), math.sin(hrx)
+                cy, sy = math.cos(hry), math.sin(hry)
+                cz, sz = math.cos(hrz), math.sin(hrz)
+                q1 = cx*cy*cz + sx*sy*sz
+                q2 = sx*cy*cz - cx*sy*sz
+                q3 = cx*sy*cz + sx*cy*sz
+                q4 = cx*cy*sz - sx*sy*cz
+                pts_lines.append(
+                    f"[[{px:.3f},{py:.3f},{pz:.3f}],[{q1:.6f},{q2:.6f},{q3:.6f},{q4:.6f}],[0,0,0,0],[{a1:.3f},{a2:.3f},0,{a4:.3f},0,9E9]]"
+                )
+                spd_lines.append(f"{spd:.1f}")
             header = (
-                f"MODULE Part{slot}\n!*** Generated {ts} PingPong Part {p_idx+1}/{total_parts} (Slot {slot})\n"
-                "!*** data3dp: X(mm), Y(mm), Z(mm), Rx(deg), Ry(deg), Rz(deg), A1,A2,A3,A4,Pump,Speed\n"
+                f"MODULE Part{slot}\n"
+                f"!*** Generated {ts} Zero-Parse Robtarget PingPong Part {p_idx+1}/{total_parts} (Slot {slot}, {n} pts)\n"
+                f"CONST num nPartCount{slot}:={n};\n"
+                f"CONST robtarget pPart{slot}{{{n}}}:=[\n"
             )
-            open_decl = f'VAR string sFileCount{slot}:="{n}";\nVAR string d3dpDynLoad{slot}{{{n}}}:=[\n'
-            body = ",\n".join(f'"{ln}"' for ln in chunk) + "\n"
+            pts_body = ",\n".join(pts_lines) + "\n];\n"
+            spd_decl = f"CONST num vPart{slot}{{{n}}}:=[\n" + ",\n".join(spd_lines) + "\n];\n"
             accessors = (
                 f"    PROC rGetCount{slot}(INOUT num nOut)\n"
-                f"        nOut:=Dim(d3dpDynLoad{slot},1);\n"
+                f"        nOut:=nPartCount{slot};\n"
                 f"    ENDPROC\n"
-                f"    PROC rGetLine{slot}(num idx, INOUT string sOut)\n"
-                f"        sOut:=d3dpDynLoad{slot}{{idx}};\n"
+                f"    PROC rGetPoint{slot}(num idx, INOUT robtarget pOut, INOUT num vOut)\n"
+                f"        pOut:=pPart{slot}{{idx}};\n"
+                f"        vOut:=vPart{slot}{{idx}};\n"
                 f"    ENDPROC\n"
             )
-            modx_str = header + open_decl + body + "];\n" + accessors + "ENDMODULE\n"
+            modx_str = header + pts_body + spd_decl + accessors + "ENDMODULE\n"
             part_name = f"{base_name}_{p_idx+1:02d}.modx"
             zf.writestr(part_name, modx_str.encode("utf-8"))
     return buf.getvalue(), total_parts
@@ -5173,7 +5211,7 @@ if KEY_OK and st.session_state.show_rapid_panel:
                                     return_raw_lines=True,
                 )
                     _base_z = st.session_state.get("base_name", "output")
-                    _zbytes, _nparts = _build_split_modx_zip(_all_lines, _base_z, chunk_size=20000)
+                    _zbytes, _nparts = _build_split_modx_zip(_all_lines, _base_z, chunk_size=50000)
                     st.session_state.rapid_zip_bytes = _zbytes
                     st.session_state.rapid_zip_parts = _nparts
                     st.sidebar.success(f"Rapid 분할 ZIP({_nparts}개 .modx) + 무제한 CSV 변환 완료 (Rz={st.session_state.rapid_rz:.2f}°)")
