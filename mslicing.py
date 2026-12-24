@@ -5174,8 +5174,45 @@ if KEY_OK and st.session_state.show_rapid_panel:
                     flatten_layer_height_mm=float((st.session_state.get("floor_flatten_meta") or {}).get("layer_height_mm", z_int)),
                                     unlimited_csv=False,
                 )
-                    st.session_state.rapid_zip_bytes = None
-                    st.sidebar.success(f"Rapid(*.MODX / *.CSV) 변환 완료 (Rz={st.session_state.rapid_rz:.2f}°)")
+                    _all_lines_s = convert_gcode_to_rapid(
+                        gtxt, rx=st.session_state.rapid_rx, ry=st.session_state.rapid_ry, rz=st.session_state.rapid_rz,
+                        preset=st.session_state.mapping_preset, swap_a3_a4=False,
+                        enable_a1_const=bool(st.session_state.ext_const_enable_a1), enable_a2_const=bool(st.session_state.ext_const_enable_a2),
+                        enable_a3=bool(st.session_state.get("ext_use_a3", False)), enable_a4=bool(st.session_state.get("ext_use_a4", False)),
+                        x_min=float(st.session_state.ext_const_xmin), x_max=float(st.session_state.ext_const_xmax),
+                        a1_at_xmin=float(st.session_state.ext_const_a1_at_xmin), a1_at_xmax=float(st.session_state.ext_const_a1_at_xmax),
+                        y_min=float(st.session_state.ext_const_ymin), y_max=float(st.session_state.ext_const_ymax),
+                        a2_at_ymin=float(st.session_state.ext_const_a2_at_ymin), a2_at_ymax=float(st.session_state.ext_const_a2_at_ymax),
+                        speed_mm_s=float(feed_mm_s), boundary_eps_mm=float(st.session_state.ext_const_eps_mm),
+                        apply_print_only=bool(st.session_state.ext_const_apply_print_only), travel_interp=bool(st.session_state.ext_const_travel_interp),
+                        singularity_avoid=bool(st.session_state.get("singularity_avoid_enable", False)),
+                        singularity_z_trigger=float(st.session_state.get("singularity_z_trigger", 0.0)),
+                        singularity_lift_z=float(st.session_state.get("singularity_lift_z", 300.0)),
+                        use_custom_endpoints=use_endpoints,
+                        start_pt=st_pt_dict, end_pt=ed_pt_dict,
+                        auto_ext=bool(st.session_state.get("rapid_endpoints_auto_ext", True)),
+                        floor_mesh=st.session_state.get("floor_mesh"),
+                        enable_floor_tilt=bool(st.session_state.get("rapid_floor_tilt_enable", False)),
+                        floor_tilt_gain=float(st.session_state.get("rapid_floor_tilt_gain", 1.0)),
+                        floor_max_tilt_deg=float(st.session_state.get("rapid_floor_max_tilt", 15.0)),
+                        floor_invert_rx=bool(st.session_state.get("rapid_floor_inv_rx", False)),
+                        floor_invert_ry=bool(st.session_state.get("rapid_floor_inv_ry", False)),
+                        floor_smooth_window=int(st.session_state.get("rapid_floor_smooth", 3)),
+                        floor_conform_mode=(
+                            str(st.session_state.get("floor_conform_mode", "vertical"))
+                            if (bool(st.session_state.get("enable_floor_conform", False)) and bool(st.session_state.get("floor_applied_flag", False)))
+                            else "vertical"
+                        ),
+                        flatten_z_floor_ref=float((st.session_state.get("floor_flatten_meta") or {}).get("z_floor_ref", 0.0)),
+                        flatten_layer_count=int((st.session_state.get("floor_flatten_meta") or {}).get("n_layers", 1)),
+                        flatten_layer_height_mm=float((st.session_state.get("floor_flatten_meta") or {}).get("layer_height_mm", z_int)),
+                        return_raw_lines=True,
+                    )
+                    _base_s = st.session_state.get("base_name", "output")
+                    _zb_s, _np_s = _build_split_modx_zip(_all_lines_s, _base_s, chunk_size=50000)
+                    st.session_state.rapid_zip_bytes = _zb_s
+                    st.session_state.rapid_zip_parts = _np_s
+                    st.sidebar.success(f"Rapid(*.MODX / 핑퐁 .ZIP / *.CSV) 변환 완료 (Rz={st.session_state.rapid_rz:.2f}°)")
                 else:
                     st.session_state.rapid_text = None
                     _all_lines = convert_gcode_to_rapid(
@@ -5222,15 +5259,15 @@ if KEY_OK and st.session_state.show_rapid_panel:
                 st.session_state.rapid_text = None
                 st.sidebar.warning(str(e), icon="⚠️")
 
-            if st.session_state.get("rapid_text") or st.session_state.get("rapid_zip_bytes") or st.session_state.get("rapid_csv_text"):
-                base = st.session_state.get("base_name", "output")
-                if st.session_state.get("rapid_text"):
-                    st.sidebar.download_button("Rapid 저장 (.modx)", st.session_state.rapid_text, file_name=f"{base}.modx", mime="text/plain", use_container_width=True)
-                if st.session_state.get("rapid_zip_bytes"):
-                    _np = st.session_state.get("rapid_zip_parts", 1)
-                    st.sidebar.download_button(f"Rapid 핑퐁 분할 저장 (.zip / {_np}개, 2만줄 단위)", st.session_state.rapid_zip_bytes, file_name=f"{base}_split_modx.zip", mime="application/zip", use_container_width=True)
-                if st.session_state.get("rapid_csv_text"):
-                    st.sidebar.download_button("Rapid 저장 (.csv / 10컬럼 무제한)", st.session_state.rapid_csv_text, file_name=f"{base}.csv", mime="text/csv", use_container_width=True)
+        if st.session_state.get("rapid_text") or st.session_state.get("rapid_zip_bytes") or st.session_state.get("rapid_csv_text"):
+            base = st.session_state.get("base_name", "output")
+            if st.session_state.get("rapid_text"):
+                st.sidebar.download_button("Rapid 저장 (.modx)", st.session_state.rapid_text, file_name=f"{base}.modx", mime="text/plain", use_container_width=True)
+            if st.session_state.get("rapid_zip_bytes"):
+                _np = st.session_state.get("rapid_zip_parts", 1)
+                st.sidebar.download_button(f"Rapid 핑퐁 분할 저장 (.zip / {_np}개, 5만줄 단위)", st.session_state.rapid_zip_bytes, file_name=f"{base}_split_modx.zip", mime="application/zip", use_container_width=True)
+            if st.session_state.get("rapid_csv_text"):
+                st.sidebar.download_button("Rapid 저장 (.csv / 10컬럼 무제한)", st.session_state.rapid_csv_text, file_name=f"{base}.csv", mime="text/csv", use_container_width=True)
 
 # =========================
 # Layout (Center + Right)
