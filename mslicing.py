@@ -4806,7 +4806,7 @@ def convert_gcode_to_rapid(
     return header + open_decl + body + "];\nENDMODULE\n"
 
 
-def _build_split_modx_zip(lines_all, base_name: str, chunk_size: int = 64000):
+def _build_split_modx_zip(lines_all, base_name: str, chunk_size: int = 20000):
     import io, zipfile
     from datetime import datetime
     ts = datetime.now().strftime("%Y-%m-%d %p %I:%M:%S")
@@ -4816,13 +4816,22 @@ def _build_split_modx_zip(lines_all, base_name: str, chunk_size: int = 64000):
         for p_idx in range(total_parts):
             chunk = lines_all[p_idx * chunk_size : (p_idx + 1) * chunk_size]
             n = len(chunk)
+            slot = "A" if (p_idx % 2 == 0) else "B"
             header = (
-                f"MODULE Converted\n!*** Generated {ts} Part {p_idx+1}/{total_parts}\n"
+                f"MODULE Part{slot}\n!*** Generated {ts} PingPong Part {p_idx+1}/{total_parts} (Slot {slot})\n"
                 "!*** data3dp: X(mm), Y(mm), Z(mm), Rx(deg), Ry(deg), Rz(deg), A1,A2,A3,A4,Pump,Speed\n"
             )
-            open_decl = f'VAR string sFileCount:="{n}";\nVAR string d3dpDynLoad{{{n}}}:=[\n'
+            open_decl = f'VAR string sFileCount{slot}:="{n}";\nVAR string d3dpDynLoad{slot}{{{n}}}:=[\n'
             body = ",\n".join(f'"{ln}"' for ln in chunk) + "\n"
-            modx_str = header + open_decl + body + "];\nENDMODULE\n"
+            accessors = (
+                f"    PROC rGetCount{slot}(INOUT num nOut)\n"
+                f"        nOut:=Dim(d3dpDynLoad{slot},1);\n"
+                f"    ENDPROC\n"
+                f"    PROC rGetLine{slot}(num idx, INOUT string sOut)\n"
+                f"        sOut:=d3dpDynLoad{slot}{{idx}};\n"
+                f"    ENDPROC\n"
+            )
+            modx_str = header + open_decl + body + "];\n" + accessors + "ENDMODULE\n"
             part_name = f"{base_name}_{p_idx+1:02d}.modx"
             zf.writestr(part_name, modx_str.encode("utf-8"))
     return buf.getvalue(), total_parts
@@ -5164,7 +5173,7 @@ if KEY_OK and st.session_state.show_rapid_panel:
                                     return_raw_lines=True,
                 )
                     _base_z = st.session_state.get("base_name", "output")
-                    _zbytes, _nparts = _build_split_modx_zip(_all_lines, _base_z, chunk_size=64000)
+                    _zbytes, _nparts = _build_split_modx_zip(_all_lines, _base_z, chunk_size=20000)
                     st.session_state.rapid_zip_bytes = _zbytes
                     st.session_state.rapid_zip_parts = _nparts
                     st.sidebar.success(f"Rapid 분할 ZIP({_nparts}개 .modx) + 무제한 CSV 변환 완료 (Rz={st.session_state.rapid_rz:.2f}°)")
@@ -5178,7 +5187,7 @@ if KEY_OK and st.session_state.show_rapid_panel:
                     st.sidebar.download_button("Rapid 저장 (.modx)", st.session_state.rapid_text, file_name=f"{base}.modx", mime="text/plain", use_container_width=True)
                 if st.session_state.get("rapid_zip_bytes"):
                     _np = st.session_state.get("rapid_zip_parts", 1)
-                    st.sidebar.download_button(f"Rapid 분할 저장 (.zip / {_np}개 .modx)", st.session_state.rapid_zip_bytes, file_name=f"{base}_split_modx.zip", mime="application/zip", use_container_width=True)
+                    st.sidebar.download_button(f"Rapid 핑퐁 분할 저장 (.zip / {_np}개, 2만줄 단위)", st.session_state.rapid_zip_bytes, file_name=f"{base}_split_modx.zip", mime="application/zip", use_container_width=True)
                 if st.session_state.get("rapid_csv_text"):
                     st.sidebar.download_button("Rapid 저장 (.csv / 10컬럼 무제한)", st.session_state.rapid_csv_text, file_name=f"{base}.csv", mime="text/csv", use_container_width=True)
 
