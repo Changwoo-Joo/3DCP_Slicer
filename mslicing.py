@@ -4895,7 +4895,7 @@ def _build_split_modx_zip(lines_all, base_name: str, chunk_size: int = 50000,
                     f"[[{comp_x:.3f},{comp_y:.3f},{z_rob:.3f}],[{q1:.6f},{q2:.6f},{q3:.6f},{q4:.6f}],[0,0,0,0],[{a1:.3f},{a2:.3f},{eax_c:.3f},{target_a4:.3f},{eax_e:.3f},9E9]]"
                 )
                 spd_lines.append(f"{spd:.1f}")
-                stream_lines.append(f"[[[{comp_x:.3f},{comp_y:.3f},{z_rob:.3f}],[{q1:.6f},{q2:.6f},{q3:.6f},{q4:.6f}],[0,0,0,0],[{a1:.3f},{a2:.3f},{a3_lin:.3f},{target_a4:.3f},{a3_lin:.3f},9E9]],{spd:.1f}]")
+                stream_lines.append(f"[[[{comp_x:.3f},{comp_y:.3f},{z_rob:.3f}],[{q1:.6f},{q2:.6f},{q3:.6f},{q4:.6f}],[0,0,0,0],[{a1:.3f},{a2:.3f},{eax_e:.3f},{target_a4:.3f},{eax_e:.3f},9E9]],{spd:.1f}]")
             header = (
                 f"MODULE Part{slot}\n"
                 f"!*** Generated {ts} Zero-Parse Robtarget PingPong Part {p_idx+1}/{total_parts} (Slot {slot}, {n} pts)\n"
