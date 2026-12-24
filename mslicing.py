@@ -4808,7 +4808,7 @@ def convert_gcode_to_rapid(
 
 def _build_split_modx_zip(lines_all, base_name: str, chunk_size: int = 50000,
                           apply_a3_mode6: bool = True,
-                          wobj_x: float = -5900.0, wobj_y: float = 1500.0,
+                          wobj_x: float = -5900.0, wobj_y: float = 1700.0,
                           tool_y_off: float = 127.0, a3_rz_off: float = 0.0,
                           a3_share_ratio: float = 0.5, a3_min: float = 0.0, a3_max: float = 500.0,
                           a4_share_ratio: float = 0.35, a4_min: float = 0.0, a4_max: float = 1000.0,
@@ -4837,7 +4837,7 @@ def _build_split_modx_zip(lines_all, base_name: str, chunk_size: int = 50000,
             a4 = vals[9]
             spd = vals[11] if vals[11] > 0 else 200.0
         dx = wobj_x + px + a1
-        dy = wobj_y + py
+        dy = wobj_y + py + a2
         c_rad = math.hypot(dx, dy)
         if c_rad < min_r:
             min_r = c_rad
@@ -5108,6 +5108,11 @@ if KEY_OK and st.session_state.show_rapid_panel:
             xyz_count = _extract_xyz_lines_count(gtxt)
             over = (xyz_count > max_slice_limit)
 
+        split_chunk_lines = int(st.sidebar.number_input(
+            "핑퐁 분할 줄 수 (.modx)", min_value=1000, max_value=64000,
+            value=int(st.session_state.get("rapid_split_chunk", 50000)), step=1000
+        ))
+        st.session_state.rapid_split_chunk = split_chunk_lines
         save_rapid_clicked = st.sidebar.button("Rapid 변환", use_container_width=True, disabled=(st.session_state.mesh is None))
         if save_rapid_clicked:
             if gtxt is None:
@@ -5243,7 +5248,7 @@ if KEY_OK and st.session_state.show_rapid_panel:
                         return_raw_lines=True,
                     )
                     _base_s = st.session_state.get("base_name", "output")
-                    _zb_s, _np_s = _build_split_modx_zip(_all_lines_s, _base_s, chunk_size=50000)
+                    _zb_s, _np_s = _build_split_modx_zip(_all_lines_s, _base_s, chunk_size=int(st.session_state.get('rapid_split_chunk', 50000)))
                     st.session_state.rapid_zip_bytes = _zb_s
                     st.session_state.rapid_zip_parts = _np_s
                     st.sidebar.success(f"Rapid(*.MODX / 핑퐁 .ZIP / *.CSV) 변환 완료 (Rz={st.session_state.rapid_rz:.2f}°)")
@@ -5285,7 +5290,7 @@ if KEY_OK and st.session_state.show_rapid_panel:
                                     return_raw_lines=True,
                 )
                     _base_z = st.session_state.get("base_name", "output")
-                    _zbytes, _nparts = _build_split_modx_zip(_all_lines, _base_z, chunk_size=50000)
+                    _zbytes, _nparts = _build_split_modx_zip(_all_lines, _base_z, chunk_size=int(st.session_state.get('rapid_split_chunk', 50000)))
                     st.session_state.rapid_zip_bytes = _zbytes
                     st.session_state.rapid_zip_parts = _nparts
                     st.sidebar.success(f"Rapid 분할 ZIP({_nparts}개 .modx) + 무제한 CSV 변환 완료 (Rz={st.session_state.rapid_rz:.2f}°)")
@@ -5299,7 +5304,7 @@ if KEY_OK and st.session_state.show_rapid_panel:
                 st.sidebar.download_button("Rapid 저장 (.modx)", st.session_state.rapid_text, file_name=f"{base}.modx", mime="text/plain", use_container_width=True)
             if st.session_state.get("rapid_zip_bytes"):
                 _np = st.session_state.get("rapid_zip_parts", 1)
-                st.sidebar.download_button(f"Rapid 핑퐁 분할 저장 (.zip / {_np}개, 5만줄 단위)", st.session_state.rapid_zip_bytes, file_name=f"{base}_split_modx.zip", mime="application/zip", use_container_width=True)
+                st.sidebar.download_button(f"Rapid 핑퐁 분할 저장 (.zip / {_np}개, {int(st.session_state.get('rapid_split_chunk', 50000)):,}줄 단위)", st.session_state.rapid_zip_bytes, file_name=f"{base}_split_modx.zip", mime="application/zip", use_container_width=True)
             if st.session_state.get("rapid_csv_text"):
                 st.sidebar.download_button("Rapid 저장 (.csv / 10컬럼 무제한)", st.session_state.rapid_csv_text, file_name=f"{base}.csv", mime="text/csv", use_container_width=True)
 
