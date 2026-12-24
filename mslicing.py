@@ -4806,43 +4806,77 @@ def convert_gcode_to_rapid(
     return header + open_decl + body + "];\nENDMODULE\n"
 
 
-def _build_split_modx_zip(lines_all, base_name: str, chunk_size: int = 50000):
-    import io, math, zipfile
-    from datetime import datetime
+def _build_split_modx_zip(lines_all, base_name: str, chunk_size: int = 50000,
+                          apply_a3_mode6: bool = True,
+                          wobj_x: float = -5900.0, wobj_y: float = 1500.0,
+                          tool_y_off: float = 127.0, a3_rz_off: float = 0.0,
+                          a3_share_ratio: float = 0.5, a3_min: float = 0.0, a3_max: float = 500.0,
+                          a4_share_ratio: float = 0.35, a4_min: float = 0.0, a4_max: float = 1000.0,
+                          real_robot: bool = False):
+    import io, zipfile, math
     ts = datetime.now().strftime("%Y-%m-%d %p %I:%M:%S")
-    total_parts = max(1, (len(lines_all) + chunk_size - 1) // chunk_size)
+    parsed_all = []
+    min_r = 1e18
+    for ln in lines_all:
+        parts = [p.strip() for p in ln.split(",")]
+        vals = []
+        for p in parts:
+            try:
+                vals.append(float(p))
+            except Exception:
+                vals.append(0.0)
+        while len(vals) < 12:
+            vals.append(0.0)
+        px, py, pz = vals[0], vals[1], vals[2]
+        rx, ry, rz = vals[3], vals[4], vals[5]
+        a1, a2 = vals[6], vals[7]
+        if len(parts) <= 10:
+            a4 = 0.0
+            spd = vals[9] if vals[9] > 0 else 200.0
+        else:
+            a4 = vals[9]
+            spd = vals[11] if vals[11] > 0 else 200.0
+        dx = wobj_x + px + a1
+        dy = wobj_y + py
+        c_rad = math.hypot(dx, dy)
+        if c_rad < min_r:
+            min_r = c_rad
+        parsed_all.append((px, py, pz, rx, ry, rz, a1, a2, a4, spd, dx, dy, c_rad))
+
+    total_parts = max(1, (len(parsed_all) + chunk_size - 1) // chunk_size)
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for p_idx in range(total_parts):
-            chunk = lines_all[p_idx * chunk_size : (p_idx + 1) * chunk_size]
-            n = len(chunk)
+            chunk = parsed_all[p_idx * chunk_size : (p_idx + 1) * chunk_size]
             slot = "A" if (p_idx % 2 == 0) else "B"
+            n = len(chunk)
             pts_lines = []
             spd_lines = []
-            for ln in chunk:
-                parts = [p.strip() for p in ln.split(",")]
-                vals = []
-                for p in parts:
-                    try:
-                        vals.append(float(p))
-                    except Exception:
-                        vals.append(0.0)
-                while len(vals) < 12:
-                    vals.append(0.0)
-                px, py, pz = vals[0], vals[1], vals[2]
-                rx, ry, rz = vals[3], vals[4], vals[5]
-                a1, a2 = vals[6], vals[7]
-                if len(parts) <= 10:
-                    a3 = 0.0
-                    a4 = 0.0
-                    spd = vals[9] if vals[9] > 0 else 200.0
+            for (px, py, pz, rx, ry, rz, a1, a2, a4, spd, dx, dy, c_rad) in chunk:
+                if apply_a3_mode6:
+                    if c_rad > tool_y_off:
+                        sin_arg = max(-1.0, min(1.0, tool_y_off / c_rad))
+                        c_rz = math.degrees(math.atan2(dy, dx) + math.asin(sin_arg)) + a3_rz_off
+                    else:
+                        c_rz = math.degrees(math.atan2(dy, dx)) + a3_rz_off
+                    applied_a3 = max(a3_min, min(a3_max, (c_rad - min_r) * a3_share_ratio))
+                    rad_rz = math.radians(c_rz)
+                    comp_x = px - applied_a3 * math.cos(rad_rz)
+                    comp_y = py - applied_a3 * math.sin(rad_rz)
+                    z_total = pz + a4
+                    target_a4 = max(a4_min, min(a4_max, z_total * a4_share_ratio))
+                    z_rob = z_total - target_a4
+                    use_rz = c_rz
+                    eax_c = applied_a3 if real_robot else 0.0
+                    eax_e = 0.0 if real_robot else applied_a3
                 else:
-                    a3 = vals[8]
-                    a4 = vals[9]
-                    spd = vals[11] if vals[11] > 0 else 200.0
+                    comp_x, comp_y, z_rob = px, py, pz
+                    target_a4 = a4
+                    use_rz = rz
+                    eax_c, eax_e = 0.0, 0.0
                 hrx = math.radians(rx * 0.5)
                 hry = math.radians(ry * 0.5)
-                hrz = math.radians(rz * 0.5)
+                hrz = math.radians(use_rz * 0.5)
                 cx, sx = math.cos(hrx), math.sin(hrx)
                 cy, sy = math.cos(hry), math.sin(hry)
                 cz, sz = math.cos(hrz), math.sin(hrz)
@@ -4851,7 +4885,7 @@ def _build_split_modx_zip(lines_all, base_name: str, chunk_size: int = 50000):
                 q3 = cx*sy*cz + sx*cy*sz
                 q4 = cx*cy*sz - sx*sy*cz
                 pts_lines.append(
-                    f"[[{px:.3f},{py:.3f},{pz:.3f}],[{q1:.6f},{q2:.6f},{q3:.6f},{q4:.6f}],[0,0,0,0],[{a1:.3f},{a2:.3f},0,{a4:.3f},0,9E9]]"
+                    f"[[{comp_x:.3f},{comp_y:.3f},{z_rob:.3f}],[{q1:.6f},{q2:.6f},{q3:.6f},{q4:.6f}],[0,0,0,0],[{a1:.3f},{a2:.3f},{eax_c:.3f},{target_a4:.3f},{eax_e:.3f},9E9]]"
                 )
                 spd_lines.append(f"{spd:.1f}")
             header = (
