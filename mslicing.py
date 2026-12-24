@@ -4847,7 +4847,7 @@ def _build_split_modx_zip(lines_all, base_name: str, chunk_size: int = 50000,
         parsed_all.append((px, py, pz, rx, ry, rz, a1, a2, a4, spd, dx, dy, c_rad))
 
     r_span = max_r - min_r
-    eff_a3_ratio = min(a3_share_ratio, a3_max / r_span) if r_span > 1e-6 else 0.0
+    eff_a3_ratio = a3_share_ratio  # 기존 공식 복원 (자동 비율 OFF)
 
     total_parts = max(1, (len(parsed_all) + chunk_size - 1) // chunk_size)
     buf = io.BytesIO()
