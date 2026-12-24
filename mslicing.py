@@ -4851,6 +4851,7 @@ def _build_split_modx_zip(lines_all, base_name: str, chunk_size: int = 50000,
 
     total_parts = max(1, (len(parsed_all) + chunk_size - 1) // chunk_size)
     buf = io.BytesIO()
+    stream_lines = []
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for p_idx in range(total_parts):
             chunk = parsed_all[p_idx * chunk_size : (p_idx + 1) * chunk_size]
@@ -4894,6 +4895,7 @@ def _build_split_modx_zip(lines_all, base_name: str, chunk_size: int = 50000,
                     f"[[{comp_x:.3f},{comp_y:.3f},{z_rob:.3f}],[{q1:.6f},{q2:.6f},{q3:.6f},{q4:.6f}],[0,0,0,0],[{a1:.3f},{a2:.3f},{eax_c:.3f},{target_a4:.3f},{eax_e:.3f},9E9]]"
                 )
                 spd_lines.append(f"{spd:.1f}")
+                stream_lines.append(f"[[[{comp_x:.3f},{comp_y:.3f},{z_rob:.3f}],[{q1:.6f},{q2:.6f},{q3:.6f},{q4:.6f}],[0,0,0,0],[{a1:.3f},{a2:.3f},{a3_lin:.3f},{target_a4:.3f},{a3_lin:.3f},9E9]],{spd:.1f}]")
             header = (
                 f"MODULE Part{slot}\n"
                 f"!*** Generated {ts} Zero-Parse Robtarget PingPong Part {p_idx+1}/{total_parts} (Slot {slot}, {n} pts)\n"
@@ -4915,6 +4917,7 @@ def _build_split_modx_zip(lines_all, base_name: str, chunk_size: int = 50000,
             modx_str = header + pts_body + spd_decl + accessors + "ENDMODULE\n"
             part_name = f"{base_name}_{p_idx+1:02d}.modx"
             zf.writestr(part_name, modx_str.encode("utf-8"))
+        zf.writestr("stream_path.txt", "\n".join(stream_lines) + "\n")
     return buf.getvalue(), total_parts
 
 # ---- 사이드바: Rapid UI ----
